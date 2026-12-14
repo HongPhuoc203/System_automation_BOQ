@@ -1,0 +1,287 @@
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from math import hypot
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, Mock
+from uuid import uuid4
+
+import ezdxf
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.api.v1.endpoints import boq, drawings
+from app.db.models import BoqItem, Drawing, EntityType, ExtractedEntity, Project, QuoteType
+from app.db.session import get_async_db
+from app.services.dwg_converter import DwgConversionError
+from app.workers import tasks
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "bad_drawings"
+
+
+@pytest.fixture
+def api():
+    db = AsyncMock()
+    db.add = Mock()
+    app = FastAPI()
+    app.include_router(drawings.router)
+    app.include_router(boq.router)
+    app.dependency_overrides[get_async_db] = lambda: db
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield client, db
+
+
+def preview(client, name):
+    return client.post("/drawings/parse-preview", files={"file": (name, (FIXTURES / name).read_bytes())})
+
+
+def test_mixed_layers_flag_counted_runs_and_skipped_devices(api):
+    result = preview(api[0], "mixed_layers.dxf").json()
+    warnings = {warning["layer"]: warning["value"] for warning in result["warnings"]
+                if warning["code"] == "LAYER_ZERO_OR_SUSPECT"}
+    assert warnings["0"]["counted_length_m"] == 40
+    assert warnings["WALL_LIGHT"]["skipped_devices"] == 5
+    assert warnings["KT_DEN"]["skipped_devices"] == 3
+    assert result["stats"]["total_polyline_length_m"] == 70
+
+
+def test_nested_blocks_warn_without_expanding(api):
+    result = preview(api[0], "nested_blocks.dxf").json()
+    warning, = [entry for entry in result["warnings"] if entry["code"] == "UNEXPANDED_BLOCKS"]
+    assert warning["block"] == "CAN_HO_DIEN_HINH_A"
+    assert warning["value"]["insertions"] == 2
+    assert len(result["blocks"]) == 1
+    assert result["polylines"] == []
+
+
+def test_exploded_dashes_report_internal_gaps(api):
+    result = preview(api[0], "exploded_dashes.dxf").json()
+    warning, = [entry for entry in result["warnings"] if entry["code"] == "EXPLODED_DASHED"]
+    assert warning["value"]["estimated_shortfall_m"] == pytest.approx(3.8)
+    assert result["polylines"][0]["total_length_m"] == 6
+
+
+def test_duplicates_report_extra_counts_and_length_without_deleting(api):
+    result = preview(api[0], "duplicate_geometry.dxf").json()
+    duplicates = {warning["layer"]: warning["value"] for warning in result["warnings"]
+                  if warning["code"] == "DUPLICATE_GEOMETRY"}
+    assert duplicates["ME_WIRE"] == {"duplicate_count": 1, "extra_length_m": 10.0}
+    assert duplicates["ME_SOCKET"] == {"duplicate_count": 1, "extra_device_count": 1}
+    assert result["blocks"][0]["quantity_count"] == 2
+    assert result["polylines"][0]["total_length_m"] == 20
+
+
+@pytest.mark.parametrize(("name", "declared_length", "suggested_unit"), [
+    ("metres_declared_mm.dxf", 0.025, "m"),
+    ("mm_declared_inches.dxf", 254, "mm"),
+])
+def test_suspect_units_do_not_change_measured_scale(api, name, declared_length, suggested_unit):
+    response = preview(api[0], name)
+    assert response.status_code == 200
+    result = response.json()
+    warning, = [entry for entry in result["warnings"] if entry["code"] == "UNITS_SUSPECT"]
+    assert warning["severity"] == "error"
+    assert warning["value"]["suggested_unit"] == suggested_unit
+    assert result["polylines"][0]["total_length_m"] == declared_length
+
+
+def test_corrupt_dxf_preview_and_upload_return_422(api, caplog):
+    client, db = api
+    db.get.return_value = Project(id=uuid4())
+    response = preview(client, "corrupted.dxf")
+    assert response.status_code == 422
+    assert "Không đọc được" in response.json()["detail"]
+    response = client.post("/drawings/upload", data={"project_id": str(db.get.return_value.id)},
+                           files={"file": ("corrupted.dxf", (FIXTURES / "corrupted.dxf").read_bytes())})
+    assert response.status_code == 422
+    assert "Không đọc được" in response.json()["detail"]
+    assert any(record.exc_info for record in caplog.records)
+    db.add.assert_not_called()
+
+
+def test_dwg_conversion_failure_returns_422(api, monkeypatch):
+    monkeypatch.setattr(drawings, "convert_dwg_to_dxf", Mock(side_effect=DwgConversionError("converter failed")), raising=False)
+    response = api[0].post("/drawings/parse-preview", files={"file": ("broken.dwg", b"AC1032")})
+    assert response.status_code == 422
+    assert "Không đọc được" in response.json()["detail"]
+    assert "converter failed" not in response.text
+
+
+def test_architecture_only_is_domain_mismatch_and_empty_result(api):
+    response = preview(api[0], "architecture_only.dxf")
+    assert response.status_code == 200
+    warnings = {entry["code"]: entry["severity"] for entry in response.json()["warnings"]}
+    assert warnings["DOMAIN_MISMATCH"] == "error"
+    assert warnings["EMPTY_RESULT"] == "warning"
+
+
+def test_clean_drawing_has_no_warnings(api):
+    response = preview(api[0], "clean.dxf")
+    assert response.status_code == 200
+    assert response.json()["warnings"] == []
+
+
+def test_unrelated_far_entities_do_not_make_clean_units_suspect(api, tmp_path):
+    doc = ezdxf.readfile(FIXTURES / "clean.dxf")
+    for x, y in ((-3_000_000, 1_000_000), (4_000_000, -2_000_000), (7_000_000, 5_000_000)):
+        doc.modelspace().add_line((x, y), (x + 1000, y), dxfattribs={"layer": "ME_WIRE"})
+    path = tmp_path / "stray_entities.dxf"
+    doc.saveas(path)
+    response = api[0].post("/drawings/parse-preview", files={"file": (path.name, path.read_bytes())})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["warnings"] == []
+    assert result["unit_scale_to_m"] == 0.001
+    assert result["polylines"][0]["total_length_m"] == 15
+
+
+def test_dense_views_warn_and_preserve_summed_quantities(api, tmp_path):
+    doc = ezdxf.new()
+    doc.units = 4
+    doc.layers.new("ME_WIRE")
+    modelspace = doc.modelspace()
+    for origin in (0, 4_000_000):
+        for column in range(4):
+            for row in range(4):
+                x, y = origin + column * 1000, row * 1000
+                modelspace.add_line((x, y), (x + 900, y + 600), dxfattribs={"layer": "ME_WIRE"})
+    path = tmp_path / "separate_views.dxf"
+    doc.saveas(path)
+    response = api[0].post("/drawings/parse-preview", files={"file": (path.name, path.read_bytes())})
+    assert response.status_code == 200
+    result = response.json()
+    warning, = result["warnings"]
+    assert warning["code"] == "MULTIPLE_PLAN_VIEWS"
+    assert warning["severity"] == "warning"
+    clusters = warning["value"]["clusters"]
+    assert [cluster["bounds_drawing_units"] for cluster in clusters] == [
+        [0, 0, 3900, 3600], [4_000_000, 0, 4_003_900, 3600],
+    ]
+    assert [cluster["counted_entities"] for cluster in clusters] == [16, 16]
+    assert result["polylines"][0]["segment_count"] == 32
+    assert result["polylines"][0]["total_length_m"] == pytest.approx(32 * hypot(0.9, 0.6), abs=0.0001)
+
+
+def test_short_touching_lines_are_not_exploded_dashes(api, tmp_path):
+    doc = ezdxf.new()
+    doc.units = 4
+    doc.layers.new("ME_WIRE")
+    for index in range(20):
+        doc.modelspace().add_line((index * 300, 0), ((index + 1) * 300, 0), dxfattribs={"layer": "ME_WIRE"})
+    path = tmp_path / "touching.dxf"
+    doc.saveas(path)
+    response = api[0].post("/drawings/parse-preview", files={"file": (path.name, path.read_bytes())})
+    assert response.json()["warnings"] == []
+
+
+def drawing_row(**overrides):
+    now = datetime.now(timezone.utc)
+    values = dict(id=uuid4(), project_id=uuid4(), floor_name="Tầng 1", filename="metres_declared_mm.dxf",
+                  file_format="DXF", raw_s3_key="raw", status="CALCULATED", insunits=4,
+                  unit_scale_to_m=Decimal("0.001"), elevation_config={}, parse_summary={}, created_at=now, updated_at=now)
+    return Drawing(**(values | overrides))
+
+
+def boq_row(drawing, **overrides):
+    values = dict(id=uuid4(), drawing_id=drawing.id, system_category="LIGHTING", layer_name="ME_WIRE",
+                  description="Dây", norm_code="UNMAPPED", mapping_source="UNMAPPED", unit="m",
+                  horizontal_qty=Decimal("0.025"), total_qty=Decimal("0.025"), vertical_qty=Decimal(0),
+                  market_material_price=Decimal(0), market_labor_price=Decimal(0),
+                  material_cost_state=Decimal(0), labor_cost_state=Decimal(0), machine_cost_state=Decimal(0),
+                  material_cost=Decimal(0), labor_cost=Decimal(0), machine_cost=Decimal(0), total_cost=Decimal(0),
+                  is_approved=False)
+    return BoqItem(**(values | overrides))
+
+
+def test_worker_persists_warnings_visible_in_drawing_status(api, monkeypatch):
+    client, api_db = api
+    drawing = drawing_row()
+    worker_db = MagicMock()
+    worker_db.get.return_value = drawing
+    monkeypatch.setattr(tasks, "SyncSessionLocal", MagicMock())
+    tasks.SyncSessionLocal.return_value.__enter__.return_value = worker_db
+    monkeypatch.setattr(tasks.storage_service, "download_to_file",
+                        lambda key, path: path.write_bytes((FIXTURES / drawing.filename).read_bytes()))
+    monkeypatch.setattr(tasks.storage_service, "upload_json", Mock())
+    monkeypatch.setattr(tasks.map_and_calculate_boq_task, "delay", Mock(return_value=Mock(id="test-task")))
+    tasks.process_cad_drawing_task.run(str(drawing.id))
+    api_db.get.return_value = drawing
+    response = client.get(f"/drawings/{drawing.id}/status")
+    assert response.status_code == 200
+    assert response.json()["warnings"][0]["code"] == "UNITS_SUSPECT"
+    assert response.json()["units_confirmed"] is None
+
+
+def test_confirming_units_remeasures_existing_boq(api, monkeypatch):
+    client, db = api
+    drawing = drawing_row()
+    project = Project(id=drawing.project_id, quote_type=QuoteType.PRIVATE, province_code="79", pricing_date=date(2026, 12, 12))
+    entity = ExtractedEntity(id=uuid4(), layer_name="ME_WIRE", entity_type=EntityType.POLYLINE,
+                             length_m=Decimal("0.025"), quantity_count=1, geometry_meta={}, attributes={})
+    item = boq_row(drawing, extracted_entity_id=entity.id, market_material_price=Decimal(10))
+    manual = boq_row(drawing, extracted_entity_id=entity.id, total_qty=Decimal(30),
+                     calculation_formula="Chỉnh tay tổng khối lượng = 30", market_material_price=Decimal(10))
+    db.get.side_effect = lambda model, key, **kwargs: {Drawing: drawing, Project: project}.get(model)
+    db.scalars.side_effect = [[entity], [item, manual]]
+    db.run_sync.side_effect = lambda op, **kwargs: op(None, **kwargs)
+    monkeypatch.setattr(drawings.storage_service, "download_to_file",
+                        lambda key, path: path.write_bytes((FIXTURES / drawing.filename).read_bytes()))
+    monkeypatch.setattr(drawings.storage_service, "upload_json", Mock())
+    response = client.patch(f"/drawings/{drawing.id}/units", json={"units_confirmed": 6})
+    assert response.status_code == 200, response.text
+    assert response.json()["units_confirmed"] == 6
+    assert response.json()["warnings"] == []
+    assert entity.length_m == item.horizontal_qty == item.total_qty == 25
+    assert item.material_cost == 250
+    assert manual.horizontal_qty == 25
+    assert manual.total_qty == 30
+    assert manual.market_material_price == 10
+
+
+def test_review_flag_uses_drawing_units_and_warning_scope(api):
+    client, db = api
+    drawing = drawing_row()
+    drawing.units_confirmed = None
+    drawing.warnings = [{"code": "LAYER_ZERO_OR_SUSPECT", "severity": "warning", "layer": "ME_WIRE",
+                         "message": "Cần kiểm tra", "suggestion": "Mở bản vẽ"}]
+    items = [boq_row(drawing), boq_row(drawing, layer_name="ME_OTHER", is_approved=True)]
+    db.get.return_value = drawing
+    db.execute.return_value = Mock()
+    db.execute.return_value.scalars.return_value.all.return_value = items
+    response = client.get(f"/drawings/{drawing.id}/boq")
+    assert [item["cad_review_required"] for item in response.json()] == [True, True]
+    assert not response.json()[1]["is_approved"]
+    drawing.units_confirmed = 4
+    response = client.get(f"/drawings/{drawing.id}/boq")
+    assert [item["cad_review_required"] for item in response.json()] == [True, False]
+    assert response.json()[1]["is_approved"]
+
+
+@pytest.mark.parametrize("commercial", [False, True])
+def test_final_export_requires_explicit_override_and_writes_audit(api, monkeypatch, commercial):
+    client, db = api
+    drawing = drawing_row()
+    drawing.warnings = [{"code": "DOMAIN_MISMATCH", "severity": "error", "message": "Sai bộ môn",
+                         "suggestion": "Kiểm tra bản vẽ"}]
+    project = Project(id=drawing.project_id, code="CAD", quote_type=QuoteType.PRIVATE,
+                      work_list=[{"sheet": "Test"}] if commercial else [])
+    monkeypatch.setattr(boq, "load_project_export_data", AsyncMock(return_value=(project, {drawing.id: drawing}, [])))
+    monkeypatch.setattr(boq, "project_quote_rows", Mock(return_value=[]))
+    exporter = Mock(return_value=b"excel")
+    monkeypatch.setattr(boq.excel_exporter_service, "export_boq", exporter)
+    path = f"/projects/{project.id}/{'commercial-export' if commercial else 'export'}"
+    request = (lambda **kwargs: client.post(path, json={"sheets": ["Test"]}, **kwargs)) if commercial else (
+        lambda **kwargs: client.get(path, **kwargs))
+    blocked = request()
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "CAD_WARNINGS_UNRESOLVED"
+    exporter.assert_not_called()
+    db.add.assert_not_called()
+    allowed = request(headers={"X-CAD-Warning-Override": "QS%20test"})
+    assert allowed.status_code == 200
+    event = db.add.call_args.args[0]
+    assert event.project_id == project.id
+    assert event.confirmed_by == "QS test"
+    assert event.warnings[0]["warnings"][0]["code"] == "DOMAIN_MISMATCH"
+    db.commit.assert_awaited_once()

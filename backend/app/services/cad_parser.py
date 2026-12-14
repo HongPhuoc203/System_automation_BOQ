@@ -1,0 +1,941 @@
+from __future__ import annotations
+
+import logging
+import math
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Optional
+
+import ezdxf
+from ezdxf.entities import DXFEntity, Insert, MText, Text
+from ezdxf.path import make_path
+from rtree import index as rtree_index
+from shapely.geometry import LineString, Point, Polygon
+
+from app.core.config import settings
+from app.services.cad_warnings import (
+    DEFAULT_CAD_WARNING_CONFIG,
+    INSUNITS_TO_METERS,
+    LINE_TYPES,
+    CadWarning,
+    CadWarningConfig,
+    CadWarningDetector,
+)
+
+logger = logging.getLogger(__name__)
+
+IGNORED_LAYERS = {"defpoints", "ashade", "viewport", "viewports", "title", "titleblock", "border", "frame"}
+
+ARCH_IGNORED_PREFIXES = (
+    "kt_",
+    "kt-",
+    "a-",
+    "a_",
+    "arch",
+    "s-",
+    "s_",
+    "str_",
+    "kcs_",
+    "dim",
+    "axis",
+    "grid",
+    "truc",
+    "khung",
+    "hatch",
+    "xref",
+)
+
+ARCH_IGNORED_TOKENS = {
+    "tuong",
+    "tường",
+    "wall",
+    "walls",
+    "door",
+    "doors",
+    "cua",
+    "cửa",
+    "window",
+    "furn",
+    "furniture",
+    "noithat",
+    "tnoithat",
+    "column",
+    "cot",
+    "cột",
+    "beam",
+    "dam",
+    "dầm",
+    "slab",
+    "stair",
+    "axis",
+    "truc",
+    "trục",
+    "grid",
+    "dim",
+    "dims",
+    "dimension",
+    "hatch",
+    "khung",
+    "title",
+    "titleblock",
+    "border",
+    "legend",
+    "chugiai",
+    "viewport",
+    "xref",
+    "table",
+    "thay",
+    "thấy",
+    "cayxanh",
+    "nettruc",
+    "netthay",
+    "netmanh",
+    "netcat",
+    "netkhuat",
+    "loptrat",
+    "betong",
+    "ghichu",
+    "cay",
+    "cây",
+    "steel",
+    "sothep",
+    "thongke",
+    "netmo",
+    "kichthuoc",
+    "logo",
+    "tuongrao",
+    "sanvuon",
+    "quyhoach",
+}
+
+LEGEND_OR_TITLE_BLOCK_KEYWORDS = (
+    "title",
+    "khung",
+    "ktdien",
+    "tnuoc",
+    "tenbanve",
+    "ten_ban_ve",
+    "ten mau",
+    "legend",
+    "chu_giai",
+    "chugiai",
+    "border",
+    "frame",
+    "north",
+    "scale",
+    "arrow",
+    "axis",
+    "grid",
+    "tim truc",
+    "truc doc",
+    "truc ngang",
+    "schematic",
+    "nguyen_ly",
+    "so_do",
+    "xref",
+    "kien truc",
+    "kientruc",
+)
+
+# Standard TCVN3 (ABC / .Vn*) single-byte to Unicode lookup table
+_TCVN3_CHAR_MAP: dict[str, str] = {
+    "µ": "à", "¸": "á", "¶": "ả", "·": "ã", "¹": "ạ",
+    "¨": "ă", "»": "ằ", "¾": "ắ", "¼": "ẳ", "½": "ẵ", "Æ": "ặ",
+    "©": "â", "Ç": "ầ", "Ê": "ấ", "È": "ẩ", "É": "ẫ", "Ë": "ậ",
+    "®": "đ",
+    "Ì": "è", "Ð": "é", "Î": "ẻ", "Ï": "ẽ", "Ñ": "ẹ",
+    "ª": "ê", "Ò": "ề", "Õ": "ế", "Ó": "ể", "Ô": "ễ", "Ö": "ệ",
+    "×": "ì", "Ý": "í", "Ø": "ỉ", "Ü": "ĩ", "Þ": "ị",
+    "ß": "ò", "ã": "ó", "á": "ỏ", "â": "õ", "ä": "ọ",
+    "«": "ô", "å": "ồ", "è": "ố", "æ": "ổ", "ç": "ỗ", "é": "ộ",
+    "¬": "ơ", "ê": "ờ", "í": "ớ", "ë": "ở", "ì": "ỡ", "î": "ợ",
+    "ï": "ù", "ó": "ú", "ñ": "ủ", "ò": "ũ", "ô": "ụ",
+    "­": "ư", "õ": "ừ", "ø": "ứ", "ö": "ử", "÷": "ữ", "ù": "ự",
+    "ú": "ỳ", "ý": "ý", "û": "ỷ", "ü": "ỹ", "þ": "ỵ",
+    "¡": "Ă", "¢": "Â", "§": "Đ", "£": "Ê", "¤": "Ô", "¥": "Ơ", "¦": "Ư",
+}
+
+_TCVN3_SIGNATURE_CHARS = set("µ¸¶·¹¨»¾¼½Æ©ÇÊÈÉË®ªÒÕÓÔÖ«åèæçé¬êíëìî­õøö÷ù§¡¢£¤¥¦")
+
+# VNI-Windows multi-character & single-character sequences (longest first)
+_VNI_SEQUENCES: list[tuple[str, str]] = [
+    ("aà", "ằ"), ("aá", "ắ"), ("aå", "ẳ"), ("aã", "ẵ"), ("aä", "ặ"),
+    ("AÀ", "Ằ"), ("AÁ", "Ắ"), ("AÅ", "Ẳ"), ("AÃ", "Ẵ"), ("AÄ", "Ặ"),
+    ("aè", "ằ"), ("aé", "ắ"), ("aê", "ẳ"), ("aë", "ẵ"), ("aï", "ạ"),
+    ("aù", "á"), ("aø", "à"), ("aû", "ả"), ("aõ", "ã"), ("aï", "ạ"),
+    ("AÙ", "Á"), ("AØ", "À"), ("AÛ", "Ả"), ("AÕ", "Ã"), ("AÏ", "Ạ"),
+    ("aê", "ă"), ("aé", "ắ"), ("aè", "ằ"), ("aú", "ẳ"), ("aü", "ẵ"), ("aë", "ặ"),
+    ("AÊ", "Ă"), ("AÉ", "Ắ"), ("AÈ", "Ằ"), ("AÚ", "Ẳ"), ("AÜ", "Ẵ"), ("AË", "Ặ"),
+    ("aâ", "â"), ("aá", "ấ"), ("aà", "ầ"), ("aå", "ẩ"), ("aã", "ẫ"), ("aä", "ậ"),
+    ("AÂ", "Â"), ("AÁ", "Ấ"), ("AÀ", "Ầ"), ("AÅ", "Ẩ"), ("AÃ", "Ẫ"), ("AÄ", "Ậ"),
+    ("eù", "é"), ("eø", "è"), ("eû", "ẻ"), ("eõ", "ẽ"), ("eï", "ẹ"),
+    ("EÙ", "É"), ("EØ", "È"), ("EÛ", "Ẻ"), ("EÕ", "Ẽ"), ("EÏ", "Ẹ"),
+    ("eâ", "ê"), ("eá", "ế"), ("eà", "ề"), ("eå", "ể"), ("eã", "ễ"), ("eä", "ệ"),
+    ("EÂ", "Ê"), ("EÁ", "Ế"), ("EÀ", "Ề"), ("EÅ", "Ể"), ("EÃ", "Ễ"), ("EÄ", "Ệ"),
+    ("où", "ó"), ("oø", "ò"), ("oû", "ỏ"), ("oõ", "õ"), ("oï", "ọ"),
+    ("OÙ", "Ó"), ("OØ", "Ò"), ("OÛ", "Ỏ"), ("OÕ", "Õ"), ("OÏ", "Ọ"),
+    ("oâ", "ô"), ("oá", "ố"), ("oà", "ồ"), ("oå", "ổ"), ("oã", "ỗ"), ("oä", "ộ"),
+    ("OÂ", "Ô"), ("OÁ", "Ố"), ("OÀ", "Ồ"), ("OÅ", "Ổ"), ("OÃ", "Ỗ"), ("OÄ", "Ộ"),
+    ("ôù", "ớ"), ("ôø", "ờ"), ("ôû", "ở"), ("ôõ", "ỡ"), ("ôï", "ợ"),
+    ("ÔÙ", "Ớ"), ("ÔØ", "Ờ"), ("ÔÛ", "Ở"), ("ÔÕ", "Ỡ"), ("ÔÏ", "Ợ"),
+    ("uù", "ú"), ("uø", "ù"), ("uû", "ủ"), ("uõ", "ũ"), ("uï", "ụ"),
+    ("UÙ", "Ú"), ("UØ", "Ù"), ("UÛ", "Ủ"), ("UÕ", "Ũ"), ("UÏ", "Ụ"),
+    ("öù", "ứ"), ("öø", "ừ"), ("öû", "ử"), ("öõ", "ữ"), ("öï", "ự"),
+    ("ÖÙ", "Ứ"), ("ÖØ", "Ừ"), ("ÖÛ", "Ử"), ("ÖÕ", "Ữ"), ("ÖÏ", "Ự"),
+    ("yù", "ý"), ("yø", "ỳ"), ("yû", "ỷ"), ("yõ", "ỹ"), ("î", "ỵ"),
+    ("YÙ", "Ý"), ("YØ", "Ỳ"), ("YÛ", "Ỷ"), ("YÕ", "Ỹ"), ("Î", "Ỵ"),
+    ("í", "í"), ("ì", "ì"), ("æ", "ỉ"), ("ó", "ĩ"), ("ò", "ị"),
+    ("Í", "Í"), ("Ì", "Ì"), ("Æ", "Ỉ"), ("Ó", "Ĩ"), ("Ò", "Ị"),
+    ("ñ", "đ"), ("Ñ", "Đ"), ("ô", "ơ"), ("Ô", "Ơ"), ("ö", "ư"), ("Ö", "Ư"),
+]
+
+_UNICODE_VI_RE = re.compile(
+    r"[ăâđêôơưĂÂĐÊÔƠƯ"
+    r"àáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ"
+    r"ÀÁẢÃẠẰẮẲẴẶẦẤẨẪẬÈÉẺẼẸỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌỒỐỔỖỘỜỚỞỠỢÙÚỦŨỤỪỨỬỮỰỲÝỶỸỴ]"
+)
+_DXF_UNICODE_ESC_RE = re.compile(r"\\U\+([0-9A-Fa-f]{4})", re.IGNORECASE)
+_DXF_SPECIAL_SYMBOLS = (
+    ("%%c", "Ø"),
+    ("%%C", "Ø"),
+    ("%%d", "°"),
+    ("%%D", "°"),
+    ("%%p", "±"),
+    ("%%P", "±"),
+    ("%%u", ""),
+    ("%%U", ""),
+    ("%%o", ""),
+    ("%%O", ""),
+)
+
+
+def sanitize_utf8_text(raw: str) -> str:
+    """Strip lone UTF-16 surrogates (e.g. from LibreDWG) and decode DXF \\U+XXXX & %%C escapes."""
+    if not raw:
+        return ""
+    cleaned = raw.encode("utf-8", errors="ignore").decode("utf-8")
+    if "\\U+" in cleaned or "\\u+" in cleaned:
+        cleaned = _DXF_UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), cleaned)
+    if "%%" in cleaned:
+        for seq, sym in _DXF_SPECIAL_SYMBOLS:
+            if seq in cleaned:
+                cleaned = cleaned.replace(seq, sym)
+    return cleaned
+
+
+_NON_LATIN1_VI_RE = re.compile(
+    r"[\u0102\u0103\u0110\u0111\u0128\u0129\u0168\u0169\u01A0\u01A1\u01AF\u01B0\u1EA0-\u1EF9]"
+)
+_TCVN3_FONT_RE = re.compile(r"(?:^|[\s/\\])(?:\.vn|vn|\.vh|vh)[a-z0-9_\-]|tcvn|abc")
+
+
+def decode_vietnamese_cad_text(raw: str, font_name: str = "") -> str:
+    """
+    Sanitize DXF Unicode escapes/surrogates and convert legacy Vietnamese AutoCAD
+    encodings (TCVN3/.Vn*/VN*/VH* and VNI) to Unicode when indicated by font metadata.
+    Leaves already-valid multi-byte Unicode Vietnamese strings untouched.
+    """
+    if not raw:
+        return ""
+
+    text = sanitize_utf8_text(raw)
+    if _NON_LATIN1_VI_RE.search(text):
+        return text
+
+    font_lower = (font_name or "").lower()
+    is_vni_font = "vni" in font_lower
+    is_tcvn3_font = bool(_TCVN3_FONT_RE.search(font_lower))
+
+    if is_vni_font:
+        out = text
+        for src, dst in _VNI_SEQUENCES:
+            if src in out:
+                out = out.replace(src, dst)
+        return out
+
+    if is_tcvn3_font:
+        return "".join(_TCVN3_CHAR_MAP.get(ch, ch) for ch in text)
+
+    return text
+
+
+def is_ignored_layer_name(layer_name: str, filter_architectural: bool = True) -> bool:
+    """Return True if a CAD layer should be skipped (Defpoints or architectural/auxiliary layer)."""
+    raw = sanitize_utf8_text(layer_name or "").strip().lower()
+    if not raw:
+        return False
+    if raw in IGNORED_LAYERS:
+        return True
+    if not filter_architectural:
+        return False
+
+    # Strip XREF or AutoCAD Bound-XREF prefix ("XREF_NAME|LAYER" or "XREF_NAME$0$LAYER")
+    local_name = re.split(r"\||\$[0-9]+\$", raw)[-1].lstrip("@")
+    if local_name in IGNORED_LAYERS:
+        return True
+    if any(local_name.startswith(pref) for pref in ARCH_IGNORED_PREFIXES):
+        return True
+    if any(
+        kw in local_name
+        for kw in (
+            "cay xanh",
+            "nét tường",
+            "net tuong",
+            "nét text",
+            "kich thuoc",
+            "kích thước",
+            "nét mờ",
+            "net mo",
+            "chỉ giới",
+            "chi gioi",
+            "block mau nha",
+            "ten mau",
+        )
+    ):
+        return True
+
+    tokens = {tok for tok in re.split(r"[\s_\-.$|:/]+", local_name) if tok}
+    return bool(tokens & ARCH_IGNORED_TOKENS)
+
+
+def is_legend_or_title_block(block_name: str) -> bool:
+    """Return True for non-M&E annotation/titleblock/legend/schematic blocks."""
+    low = sanitize_utf8_text(block_name or "").strip().lower()
+    if not low:
+        return False
+    return any(kw in low for kw in LEGEND_OR_TITLE_BLOCK_KEYWORDS)
+
+
+@dataclass(slots=True)
+class TextAnnotation:
+    text: str
+    x: float
+    y: float
+    layer: str
+
+
+@dataclass(slots=True)
+class BlockAggregate:
+    layer_name: str
+    block_name: str
+    quantity_count: int
+    nearest_text: Optional[str] = None
+    nearest_text_distance_m: Optional[float] = None
+    attributes: dict[str, Any] = field(default_factory=dict)
+    sample_points_m: list[list[float]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class PolylineAggregate:
+    layer_name: str
+    entity_type: str  # POLYLINE / LINE / ARC / SPLINE (normalized to POLYLINE in DB)
+    segment_count: int
+    total_length_m: Decimal
+    nearest_text: Optional[str] = None
+    nearest_text_distance_m: Optional[float] = None
+    bbox_m: Optional[list[float]] = None
+
+
+@dataclass(slots=True)
+class ParsedCadResult:
+    insunits: int
+    unit_scale_to_m: float
+    layers_found: list[str]
+    block_aggregates: list[BlockAggregate]
+    polyline_aggregates: list[PolylineAggregate]
+    render_json: dict[str, Any]
+    stats: dict[str, Any]
+    warnings: list[CadWarning] = field(default_factory=list)
+
+
+class CadParserService:
+    """
+    Pure-Python CAD geometry parser using ezdxf, shapely, and rtree.
+    Strictly deterministic: handles drawing cleanup, architectural layer filtering,
+    TCVN3/VNI Vietnamese decoding, block counting (ATTRIB-first), XREF/legend filtering,
+    polyline length measurement by layer, and layer-aware nearest-text spatial lookup.
+    """
+
+    def __init__(
+        self,
+        max_text_search_radius_m: Optional[float] = None,
+        curve_flattening_distance_m: Optional[float] = None,
+        warning_config: CadWarningConfig = DEFAULT_CAD_WARNING_CONFIG,
+    ) -> None:
+        self.max_text_search_radius_m = (
+            max_text_search_radius_m
+            if max_text_search_radius_m is not None
+            else settings.CAD_MAX_TEXT_SEARCH_RADIUS_M
+        )
+        self.curve_flattening_distance_m = (
+            curve_flattening_distance_m
+            if curve_flattening_distance_m is not None
+            else settings.CAD_CURVE_FLATTENING_DISTANCE_M
+        )
+        self.warning_config = warning_config
+
+    def parse_dxf_file(
+        self,
+        file_path: str | Path,
+        unit_scale_override: Optional[float] = None,
+        region_polygon_m: Optional[list[tuple[float, float]]] = None,
+        include_frozen_layers: bool = False,
+        filter_architectural_layers: bool = True,
+        confirmed_units: int | None = None,
+    ) -> ParsedCadResult:
+        """
+        Parse a DXF file from disk, clean entities, count blocks, measure polylines
+        grouped by layer, attach ATTRIB/nearest text annotations via R-tree, and produce
+        lightweight 2D JSON for frontend rendering.
+        """
+        path = Path(file_path)
+        if not path.exists():
+            raise FileNotFoundError(f"DXF file not found: {path}")
+
+        doc = ezdxf.readfile(str(path))
+        msp = doc.modelspace()
+
+        insunits = int(doc.header.get("$INSUNITS", 0) or 0)
+        scale_to_m = INSUNITS_TO_METERS.get(insunits, INSUNITS_TO_METERS[0])
+        if confirmed_units is not None:
+            scale_to_m = INSUNITS_TO_METERS[confirmed_units]
+        elif unit_scale_override is not None:
+            scale_to_m = unit_scale_override
+        warning_detector = CadWarningDetector(doc, scale_to_m, self.warning_config)
+
+        region_poly: Optional[Polygon] = (
+            Polygon(region_polygon_m) if region_polygon_m and len(region_polygon_m) >= 3 else None
+        )
+
+        style_fonts = self._collect_style_fonts(doc)
+        active_layers, ignored_arch_layers = self._collect_active_layers(
+            doc,
+            include_frozen=include_frozen_layers,
+            filter_architectural=filter_architectural_layers,
+        )
+
+        # 1. Extract TEXT & MTEXT (decoding TCVN3/VNI) and build R-tree spatial index (in meters)
+        texts, text_rtree = self._build_text_index(
+            msp, active_layers, scale_to_m, region_poly, style_fonts, filter_architectural_layers
+        )
+
+        # 2. Extract and count INSERT blocks + measure linear entities
+        block_buckets: dict[tuple[str, str], dict[str, Any]] = defaultdict(
+            lambda: {
+                "count": 0,
+                "attributes": defaultdict(set),
+                "points_m": [],
+                "attrib_texts": [],
+                "same_layer_texts": [],
+                "fallback_texts": [],
+                "same_layer_distances": [],
+                "fallback_distances": [],
+            }
+        )
+        polyline_buckets: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {
+                "count": 0,
+                "length_m": 0.0,
+                "same_layer_texts": [],
+                "fallback_texts": [],
+                "same_layer_distances": [],
+                "fallback_distances": [],
+                "min_x": math.inf,
+                "min_y": math.inf,
+                "max_x": -math.inf,
+                "max_y": -math.inf,
+            }
+        )
+
+        render_polylines: list[dict[str, Any]] = []
+        render_blocks: list[dict[str, Any]] = []
+        layers_seen: set[str] = set()
+        xref_blocks_skipped = 0
+        legend_blocks_skipped = 0
+
+        global_min_x, global_min_y = math.inf, math.inf
+        global_max_x, global_max_y = -math.inf, -math.inf
+
+        flattening_raw = max(self.curve_flattening_distance_m / scale_to_m, 1e-4)
+
+        for entity in msp:
+            raw_layer = str(entity.dxf.layer) if entity.dxf.hasattr("layer") else "0"
+            layer_name = sanitize_utf8_text(raw_layer)
+            ignored_layer = is_ignored_layer_name(layer_name, filter_architectural=False)
+            architectural_layer = not ignored_layer and is_ignored_layer_name(layer_name)
+            dxftype = entity.dxftype()
+            me_entity = warning_detector.observe_content(entity, layer_name, architectural_layer, ignored_layer)
+            if ignored_layer or (filter_architectural_layers and architectural_layer):
+                ignored_arch_layers.add(layer_name)
+                if architectural_layer and me_entity and dxftype == "INSERT":
+                    warning_detector.skipped_devices[layer_name] += 1
+                continue
+            if active_layers is not None and raw_layer not in active_layers and layer_name not in active_layers:
+                continue
+
+            if dxftype == "INSERT":
+                if self._is_xref_insert(doc, entity):
+                    xref_blocks_skipped += 1
+                    continue
+
+                block_name = self._resolve_block_name(entity)
+                if is_legend_or_title_block(block_name):
+                    legend_blocks_skipped += 1
+                    continue
+
+                insert_pt = entity.dxf.insert
+                x_m = float(insert_pt.x) * scale_to_m
+                y_m = float(insert_pt.y) * scale_to_m
+
+                if region_poly is not None and not region_poly.contains(Point(x_m, y_m)):
+                    continue
+
+                warning_detector.observe_insert(entity, layer_name, block_name)
+                layers_seen.add(layer_name)
+                attribs = self._extract_insert_attribs(entity, style_fonts)
+                attrib_summary = self._summarize_attribs(attribs)
+
+                bucket = block_buckets[(layer_name, block_name)]
+                bucket["count"] += 1
+                for k, v in attribs.items():
+                    if v:
+                        bucket["attributes"][k].add(v)
+                if len(bucket["points_m"]) < 50:
+                    bucket["points_m"].append([round(x_m, 3), round(y_m, 3)])
+
+                if attrib_summary:
+                    bucket["attrib_texts"].append(attrib_summary)
+                else:
+                    nearest_txt, nearest_dist, same_layer = self._find_nearest_text_detailed(
+                        x_m, y_m, texts, text_rtree, preferred_layer=layer_name
+                    )
+                    if nearest_txt:
+                        if same_layer:
+                            bucket["same_layer_texts"].append(nearest_txt)
+                            if nearest_dist is not None:
+                                bucket["same_layer_distances"].append(nearest_dist)
+                        else:
+                            bucket["fallback_texts"].append(nearest_txt)
+                            if nearest_dist is not None:
+                                bucket["fallback_distances"].append(nearest_dist)
+
+                global_min_x = min(global_min_x, x_m)
+                global_min_y = min(global_min_y, y_m)
+                global_max_x = max(global_max_x, x_m)
+                global_max_y = max(global_max_y, y_m)
+
+                render_blocks.append(
+                    {
+                        "layer": layer_name,
+                        "name": block_name,
+                        "x": round(x_m, 3),
+                        "y": round(y_m, 3),
+                        "attribs": attribs,
+                    }
+                )
+
+            elif dxftype in LINE_TYPES:
+                line_geom_m = self._entity_to_linestring_m(
+                    entity, scale_to_m=scale_to_m, flattening_raw=flattening_raw
+                )
+                if line_geom_m is None or line_geom_m.length <= 1e-6:
+                    continue
+
+                if region_poly is not None:
+                    clipped = line_geom_m.intersection(region_poly)
+                    if clipped.is_empty or clipped.length <= 1e-6:
+                        continue
+                    seg_len_m = float(clipped.length)
+                    centroid = clipped.centroid
+                else:
+                    seg_len_m = float(line_geom_m.length)
+                    centroid = line_geom_m.centroid
+
+                warning_detector.observe_line(entity, raw_layer, layer_name, line_geom_m, seg_len_m, architectural_layer)
+                layers_seen.add(layer_name)
+                nearest_txt, nearest_dist, same_layer = self._find_nearest_text_detailed(
+                    centroid.x, centroid.y, texts, text_rtree, preferred_layer=layer_name
+                )
+
+                minx, miny, maxx, maxy = line_geom_m.bounds
+                pb = polyline_buckets[layer_name]
+                pb["count"] += 1
+                pb["length_m"] += seg_len_m
+                pb["min_x"] = min(pb["min_x"], minx)
+                pb["min_y"] = min(pb["min_y"], miny)
+                pb["max_x"] = max(pb["max_x"], maxx)
+                pb["max_y"] = max(pb["max_y"], maxy)
+                if nearest_txt:
+                    if same_layer:
+                        pb["same_layer_texts"].append(nearest_txt)
+                        if nearest_dist is not None:
+                            pb["same_layer_distances"].append(nearest_dist)
+                    else:
+                        pb["fallback_texts"].append(nearest_txt)
+                        if nearest_dist is not None:
+                            pb["fallback_distances"].append(nearest_dist)
+
+                global_min_x = min(global_min_x, minx)
+                global_min_y = min(global_min_y, miny)
+                global_max_x = max(global_max_x, maxx)
+                global_max_y = max(global_max_y, maxy)
+
+                coords_rounded = [
+                    [round(c[0], 3), round(c[1], 3)] for c in line_geom_m.coords
+                ]
+                render_polylines.append(
+                    {
+                        "layer": layer_name,
+                        "type": dxftype,
+                        "length_m": round(seg_len_m, 4),
+                        "points": coords_rounded,
+                    }
+                )
+
+        # 3. Build deterministic aggregates
+        block_aggregates: list[BlockAggregate] = []
+        for (layer_name, block_name), data in sorted(block_buckets.items()):
+            if data["attrib_texts"]:
+                common_text = self._most_common_text(data["attrib_texts"])
+                avg_dist: Optional[float] = 0.0
+            elif data["same_layer_texts"]:
+                common_text = self._most_common_text(data["same_layer_texts"])
+                dists = data["same_layer_distances"]
+                avg_dist = round(sum(dists) / len(dists), 3) if dists else None
+            else:
+                common_text = self._most_common_text(data["fallback_texts"])
+                dists = data["fallback_distances"]
+                avg_dist = round(sum(dists) / len(dists), 3) if dists else None
+
+            attrs_serialized = {k: sorted(v) for k, v in data["attributes"].items()}
+            block_aggregates.append(
+                BlockAggregate(
+                    layer_name=layer_name,
+                    block_name=block_name,
+                    quantity_count=data["count"],
+                    nearest_text=common_text,
+                    nearest_text_distance_m=avg_dist,
+                    attributes=attrs_serialized,
+                    sample_points_m=data["points_m"],
+                )
+            )
+
+        polyline_aggregates: list[PolylineAggregate] = []
+        for layer_name, data in sorted(polyline_buckets.items()):
+            if data["same_layer_texts"]:
+                common_text = self._most_common_text(data["same_layer_texts"])
+                dists = data["same_layer_distances"]
+            else:
+                common_text = self._most_common_text(data["fallback_texts"])
+                dists = data["fallback_distances"]
+            avg_dist = round(sum(dists) / len(dists), 3) if dists else None
+            bbox = (
+                [
+                    round(data["min_x"], 3),
+                    round(data["min_y"], 3),
+                    round(data["max_x"], 3),
+                    round(data["max_y"], 3),
+                ]
+                if data["min_x"] < math.inf
+                else None
+            )
+            polyline_aggregates.append(
+                PolylineAggregate(
+                    layer_name=layer_name,
+                    entity_type="POLYLINE",
+                    segment_count=data["count"],
+                    total_length_m=Decimal(f"{data['length_m']:.4f}"),
+                    nearest_text=common_text,
+                    nearest_text_distance_m=avg_dist,
+                    bbox_m=bbox,
+                )
+            )
+
+        bounds = (
+            [
+                round(global_min_x, 3),
+                round(global_min_y, 3),
+                round(global_max_x, 3),
+                round(global_max_y, 3),
+            ]
+            if global_min_x < math.inf
+            else [0.0, 0.0, 0.0, 0.0]
+        )
+
+        render_json = {
+            "units": "meters",
+            "insunits": insunits,
+            "scale_to_m": scale_to_m,
+            "bounds_m": bounds,
+            "layers": sorted(layers_seen),
+            "blocks": render_blocks[:5000],
+            "polylines": render_polylines[:10000],
+            "texts": [
+                {"text": t.text, "x": round(t.x, 3), "y": round(t.y, 3), "layer": t.layer}
+                for t in texts[:2000]  # cap preview texts to keep viewer payload lightweight
+            ],
+        }
+
+        stats = {
+            "total_block_types": len(block_aggregates),
+            "total_block_instances": sum(b.quantity_count for b in block_aggregates),
+            "total_polyline_layers": len(polyline_aggregates),
+            "total_polyline_length_m": float(
+                sum((p.total_length_m for p in polyline_aggregates), Decimal("0.0"))
+            ),
+            "total_texts_indexed": len(texts),
+            "xref_blocks_skipped": xref_blocks_skipped,
+            "legend_blocks_skipped": legend_blocks_skipped,
+            "ignored_arch_layers_count": len(ignored_arch_layers),
+            "ignored_arch_layers": sorted(ignored_arch_layers)[:50],
+        }
+
+        warnings = warning_detector.finish(insunits, confirmed_units is not None,
+                                           empty=not block_aggregates and not polyline_aggregates)
+        render_json["warnings"] = warnings
+        return ParsedCadResult(
+            insunits=insunits,
+            unit_scale_to_m=scale_to_m,
+            layers_found=sorted(layers_seen),
+            block_aggregates=block_aggregates,
+            polyline_aggregates=polyline_aggregates,
+            render_json=render_json,
+            stats=stats,
+            warnings=warnings,
+        )
+
+    @staticmethod
+    def _collect_style_fonts(doc: ezdxf.document.Drawing) -> dict[str, str]:
+        fonts: dict[str, str] = {}
+        if not hasattr(doc, "styles"):
+            return fonts
+        try:
+            for style in doc.styles:
+                name = str(style.dxf.name).lower()
+                font = str(getattr(style.dxf, "font", "") or "")
+                bigfont = str(getattr(style.dxf, "bigfont", "") or "")
+                fonts[name] = f"{name} {font} {bigfont}".strip()
+        except Exception:
+            pass
+        return fonts
+
+    def _collect_active_layers(
+        self,
+        doc: ezdxf.document.Drawing,
+        include_frozen: bool,
+        filter_architectural: bool = True,
+    ) -> tuple[Optional[set[str]], set[str]]:
+        ignored_arch: set[str] = set()
+        if not hasattr(doc, "layers"):
+            return None, ignored_arch
+        active: set[str] = set()
+        for layer in doc.layers:
+            raw_lname = str(layer.dxf.name)
+            lname = sanitize_utf8_text(raw_lname)
+            if is_ignored_layer_name(lname, filter_architectural=filter_architectural):
+                ignored_arch.add(lname)
+                continue
+            if not layer.is_on():
+                continue
+            if not include_frozen and layer.is_frozen():
+                continue
+            active.add(raw_lname)
+            active.add(lname)
+        return active, ignored_arch
+
+    def _build_text_index(
+        self,
+        msp: Any,
+        active_layers: Optional[set[str]],
+        scale_to_m: float,
+        region_poly: Optional[Polygon],
+        style_fonts: dict[str, str],
+        filter_architectural: bool,
+    ) -> tuple[list[TextAnnotation], rtree_index.Index]:
+        texts: list[TextAnnotation] = []
+        idx = rtree_index.Index()
+
+        for entity in msp.query("TEXT MTEXT"):
+            raw_layer = str(entity.dxf.layer) if entity.dxf.hasattr("layer") else "0"
+            layer_name = sanitize_utf8_text(raw_layer)
+            if is_ignored_layer_name(layer_name, filter_architectural=filter_architectural):
+                continue
+            if active_layers is not None and raw_layer not in active_layers and layer_name not in active_layers:
+                continue
+
+            style_name = str(entity.dxf.style).lower() if entity.dxf.hasattr("style") else ""
+            font_hint = style_fonts.get(style_name, style_name)
+
+            raw_text = ""
+            if isinstance(entity, MText):
+                raw_text = entity.plain_text().strip()
+                pt = entity.dxf.insert
+            elif isinstance(entity, Text):
+                raw_text = str(entity.dxf.text).strip()
+                pt = entity.dxf.insert
+            else:
+                continue
+
+            decoded = decode_vietnamese_cad_text(raw_text, font_hint).strip()
+            if not decoded:
+                continue
+
+            x_m = float(pt.x) * scale_to_m
+            y_m = float(pt.y) * scale_to_m
+
+            if region_poly is not None and not region_poly.contains(Point(x_m, y_m)):
+                continue
+
+            item_id = len(texts)
+            texts.append(
+                TextAnnotation(text=decoded, x=x_m, y=y_m, layer=layer_name)
+            )
+            idx.insert(item_id, (x_m, y_m, x_m, y_m))
+
+        return texts, idx
+
+    def _find_nearest_text(
+        self,
+        x_m: float,
+        y_m: float,
+        texts: list[TextAnnotation],
+        idx: rtree_index.Index,
+        preferred_layer: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[float]]:
+        txt, dist, _ = self._find_nearest_text_detailed(
+            x_m, y_m, texts, idx, preferred_layer=preferred_layer
+        )
+        return txt, dist
+
+    def _find_nearest_text_detailed(
+        self,
+        x_m: float,
+        y_m: float,
+        texts: list[TextAnnotation],
+        idx: rtree_index.Index,
+        preferred_layer: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[float], bool]:
+        if not texts:
+            return None, None, False
+
+        r = self.max_text_search_radius_m
+        candidate_ids = list(idx.intersection((x_m - r, y_m - r, x_m + r, y_m + r)))
+        if not candidate_ids:
+            return None, None, False
+
+        same_layer_text: Optional[str] = None
+        same_layer_dist = math.inf
+        any_layer_text: Optional[str] = None
+        any_layer_dist = math.inf
+
+        for cid in candidate_ids:
+            t = texts[cid]
+            dist = math.hypot(t.x - x_m, t.y - y_m)
+            if dist > r:
+                continue
+            if preferred_layer is not None and t.layer == preferred_layer and dist < same_layer_dist:
+                same_layer_dist = dist
+                same_layer_text = t.text
+            if dist < any_layer_dist:
+                any_layer_dist = dist
+                any_layer_text = t.text
+
+        if same_layer_text is not None:
+            return same_layer_text, round(same_layer_dist, 3), True
+        if any_layer_text is not None:
+            return any_layer_text, round(any_layer_dist, 3), False
+        return None, None, False
+
+    @staticmethod
+    def _is_xref_insert(doc: ezdxf.document.Drawing, insert_entity: Insert) -> bool:
+        try:
+            blk = doc.blocks.get(insert_entity.dxf.name)
+            if blk is not None and getattr(blk, "is_xref", False):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _resolve_block_name(self, insert_entity: Insert) -> str:
+        """Resolve effective block name, handling anonymous dynamic blocks (*U...) if present."""
+        name = sanitize_utf8_text(str(insert_entity.dxf.name))
+        if name.startswith("*U"):
+            try:
+                blk = insert_entity.block()
+                if blk and hasattr(blk, "name") and not blk.name.startswith("*U"):
+                    return sanitize_utf8_text(str(blk.name))
+            except Exception:
+                pass
+        return name
+
+    def _extract_insert_attribs(
+        self, insert_entity: Insert, style_fonts: Optional[dict[str, str]] = None
+    ) -> dict[str, str]:
+        attribs: dict[str, str] = {}
+        fonts = style_fonts or {}
+        try:
+            for attrib in insert_entity.attribs:
+                tag = str(attrib.dxf.tag).strip()
+                style_name = str(attrib.dxf.style).lower() if attrib.dxf.hasattr("style") else ""
+                font_hint = fonts.get(style_name, style_name)
+                val = decode_vietnamese_cad_text(str(attrib.dxf.text).strip(), font_hint).strip()
+                if tag and val:
+                    attribs[tag] = val
+        except Exception:
+            pass
+        return attribs
+
+    @staticmethod
+    def _summarize_attribs(attribs: dict[str, str]) -> Optional[str]:
+        """Build a clean semantic string from block ATTRIB tags, prioritizing technical specs."""
+        if not attribs:
+            return None
+        ignored_tags = {"NO", "STT", "SEQ", "REV", "DATE"}
+        meaningful = [
+            f"{k}:{v}" if len(attribs) > 1 else v
+            for k, v in attribs.items()
+            if k.upper() not in ignored_tags and any(ch.isalnum() for ch in v)
+        ]
+        if not meaningful:
+            return None
+        return " | ".join(meaningful[:4])
+
+    def _entity_to_linestring_m(
+        self,
+        entity: DXFEntity,
+        scale_to_m: float,
+        flattening_raw: float,
+    ) -> Optional[LineString]:
+        try:
+            dxftype = entity.dxftype()
+            if dxftype == "LINE":
+                s = entity.dxf.start
+                e = entity.dxf.end
+                return LineString(
+                    [(float(s.x) * scale_to_m, float(s.y) * scale_to_m),
+                     (float(e.x) * scale_to_m, float(e.y) * scale_to_m)]
+                )
+
+            path = make_path(entity)
+            pts = [
+                (float(v.x) * scale_to_m, float(v.y) * scale_to_m)
+                for v in path.flattening(distance=flattening_raw)
+            ]
+            if len(pts) < 2:
+                return None
+            return LineString(pts)
+        except Exception as exc:
+            logger.debug("Failed converting entity %s to LineString: %s", entity.dxftype(), exc)
+            return None
+
+    @staticmethod
+    def _most_common_text(texts: list[str]) -> Optional[str]:
+        if not texts:
+            return None
+        counts: dict[str, int] = defaultdict(int)
+        for t in texts:
+            counts[t] += 1
+        return max(counts.items(), key=lambda kv: kv[1])[0]

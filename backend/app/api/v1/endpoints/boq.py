@@ -1,0 +1,490 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Optional
+from urllib.parse import unquote
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import Response
+from sqlalchemy import and_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import (
+    BoqItem,
+    CadExportOverride,
+    Drawing,
+    ExtractedEntity,
+    HistoricalQuoteItem,
+    MappingMemory,
+    MappingSource,
+    NormCatalog,
+    Project,
+    QuoteType,
+)
+from app.db.session import get_async_db
+from app.schemas.boq import ApproveBoqRequest, BoqItemRead, BoqItemUpdate, CommercialQuoteOptions
+from app.services.cad_warnings import warning_applies
+from app.services.calculator import BoqCalculatorService
+from app.services.excel_exporter import excel_exporter_service
+from app.services.units import cad_quantity_unit, is_compatible_cad_unit, norm_quantity_divisor
+from app.services.work_list import project_quote_rows
+
+router = APIRouter(tags=["BOQ & Excel Export"])
+
+
+async def get_boq_item_for_update(db: AsyncSession, item_id: UUID) -> tuple[BoqItem, Project]:
+    project = await db.scalar(
+        select(Project)
+        .join(Drawing, Drawing.project_id == Project.id)
+        .join(BoqItem, BoqItem.drawing_id == Drawing.id)
+        .where(BoqItem.id == item_id)
+        .with_for_update(of=Project)
+    )
+    item = await db.get(BoqItem, item_id, with_for_update=True) if project is not None else None
+    if item is None or project is None:
+        raise HTTPException(status_code=404, detail="BOQ item not found.")
+    return item, project
+
+
+def check_cad_unit(entity: ExtractedEntity | None, unit: str) -> None:
+    if entity is not None and not is_compatible_cad_unit(entity.entity_type, unit):
+        expected = cad_quantity_unit(entity.entity_type)
+        raise HTTPException(422, f"Đơn vị {unit!r} không phù hợp với khối lượng CAD ({expected}).")
+
+
+def boq_with_cad_review(item: BoqItem, drawing: Drawing | None) -> BoqItemRead:
+    output = BoqItemRead.model_validate(item)
+    if drawing is None:
+        return output
+    if drawing.units_confirmed is None:
+        return output.model_copy(update={"is_approved": False, "approved_by": None, "cad_review_required": True})
+    return output.model_copy(update={"cad_review_required": not item.is_approved and any(
+        warning_applies(warning, item.layer_name, item.block_name) for warning in drawing.warnings or []
+    )})
+
+
+@router.get("/drawings/{drawing_id}/boq", response_model=list[BoqItemRead])
+async def get_drawing_boq(drawing_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    drawing = await db.get(Drawing, drawing_id)
+    if drawing is None:
+        raise HTTPException(status_code=404, detail="Drawing not found.")
+
+    result = await db.execute(
+        select(BoqItem)
+        .where(BoqItem.drawing_id == drawing_id)
+        .order_by(BoqItem.system_category, BoqItem.layer_name)
+    )
+    return [boq_with_cad_review(item, drawing) for item in result.scalars().all()]
+
+
+@router.post("/boq/{boq_item_id}/approve", response_model=BoqItemRead)
+async def approve_boq_item(
+    boq_item_id: UUID,
+    payload: ApproveBoqRequest,
+    db: AsyncSession = Depends(get_async_db),
+):
+    item, project = await get_boq_item_for_update(db, boq_item_id)
+    drawing = await db.get(Drawing, item.drawing_id)
+    if drawing is not None and drawing.units_confirmed is None:
+        raise HTTPException(409, "Xác nhận đơn vị bản vẽ trước khi duyệt khối lượng CAD.")
+
+    norm_res = await db.execute(
+        select(NormCatalog)
+        .where(NormCatalog.norm_code == payload.norm_code)
+        .order_by(NormCatalog.effective_from.desc())
+        .limit(1)
+    )
+    norm = norm_res.scalar_one_or_none()
+    if norm is None:
+        raise HTTPException(
+            status_code=404, detail=f"Norm code '{payload.norm_code}' not found in NormCatalog."
+        )
+
+    entity = await db.get(ExtractedEntity, item.extracted_entity_id) if item.extracted_entity_id else None
+    check_cad_unit(entity, norm.unit)
+    item.norm_id = norm.id
+    item.norm_unit = norm.unit
+    item.norm_code = norm.norm_code
+    item.description = norm.name
+    item.unit = cad_quantity_unit(entity.entity_type, norm.unit) if entity else norm.unit
+    item.mapping_source = MappingSource.MANUAL
+    item.is_approved = True
+    item.approved_by = payload.approved_by
+    item.approved_at = datetime.now(timezone.utc)
+
+    # Recalculate VL/NC/M cost deterministically in Python
+    cost_res = await db.run_sync(
+        BoqCalculatorService.calculate_norm_costs,
+        norm=norm,
+        total_qty=item.total_qty,
+        province_code=project.province_code,
+        pricing_date=project.pricing_date,
+    )
+
+    item.material_unit_price = None
+    item.labor_unit_price = None
+    BoqCalculatorService.store_state_cost(item, cost_res)
+    BoqCalculatorService.apply_quote_mode(item, project.quote_type)
+
+    if payload.save_to_memory and entity is not None:
+        mem_project_id = project.id if payload.memory_scope_project_only else None
+        existing_mem = await db.execute(
+            select(MappingMemory).where(
+                and_(
+                    MappingMemory.project_id == mem_project_id,
+                    MappingMemory.entity_type == entity.entity_type,
+                    MappingMemory.layer_name == entity.layer_name,
+                    MappingMemory.block_name == entity.block_name,
+                )
+            )
+        )
+        mem = existing_mem.scalar_one_or_none()
+        if mem is None:
+            db.add(
+                MappingMemory(
+                    project_id=mem_project_id,
+                    entity_type=entity.entity_type,
+                    layer_name=entity.layer_name,
+                    block_name=entity.block_name,
+                    text_pattern=entity.nearest_text,
+                    norm_id=norm.id,
+                    norm_code=norm.norm_code,
+                    created_by=payload.approved_by,
+                )
+            )
+        else:
+            mem.norm_id = norm.id
+            mem.norm_code = norm.norm_code
+            mem.hit_count += 1
+            mem.last_used_at = datetime.now(timezone.utc)
+
+    await db.commit()
+    await db.refresh(item)
+    return boq_with_cad_review(item, drawing)
+
+
+@router.patch("/boq/{boq_item_id}", response_model=BoqItemRead, summary="Sửa trực tiếp khối lượng hoặc đơn giá trên dòng BOQ")
+async def update_boq_item(
+    boq_item_id: UUID,
+    payload: BoqItemUpdate,
+    db: AsyncSession = Depends(get_async_db),
+):
+    item, project = await get_boq_item_for_update(db, boq_item_id)
+    entity = await db.get(ExtractedEntity, item.extracted_entity_id) if item.extracted_entity_id else None
+
+    if payload.description is not None:
+        item.description = payload.description
+    if payload.specification is not None:
+        item.specification = payload.specification
+    if payload.brand_origin is not None:
+        item.brand_origin = payload.brand_origin
+    if payload.unit is not None:
+        check_cad_unit(entity, payload.unit)
+        if entity is not None and norm_quantity_divisor(payload.unit) != 1:
+            raise HTTPException(422, "Nhập khối lượng CAD theo đơn vị cơ sở; bội số thuộc đơn vị định mức.")
+        item.unit = cad_quantity_unit(entity.entity_type, payload.unit) if entity else payload.unit
+
+    if payload.norm_code is not None:
+        trimmed_code = payload.norm_code.strip()
+        if trimmed_code == "" or trimmed_code == "UNMAPPED":
+            item.norm_id = None
+            item.norm_unit = None
+            item.norm_code = "UNMAPPED"
+        else:
+            norm_res = await db.execute(
+                select(NormCatalog)
+                .where(NormCatalog.norm_code == trimmed_code)
+                .order_by(NormCatalog.effective_from.desc())
+                .limit(1)
+            )
+            norm = norm_res.scalar_one_or_none()
+            if norm is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Norm code '{trimmed_code}' not found in NormCatalog."
+                )
+            check_cad_unit(entity, norm.unit)
+            item.norm_id = norm.id
+            item.norm_unit = norm.unit
+            item.norm_code = norm.norm_code
+            if entity is not None:
+                item.unit = cad_quantity_unit(entity.entity_type, norm.unit)
+
+    calculator = BoqCalculatorService
+    state_prices = {
+        group: calculator.state_unit_price(item, group)
+        for group in ("materials", "labor", "machines")
+    }
+    if payload.total_qty is not None:
+        item.total_qty = payload.total_qty
+        item.calculation_formula = f"Chỉnh tay tổng khối lượng = {payload.total_qty}"
+
+    has_price_edit = payload.material_unit_price is not None or payload.labor_unit_price is not None
+    if project.quote_type == QuoteType.PRIVATE:
+        if payload.material_unit_price is not None:
+            item.market_material_price = payload.material_unit_price
+        if payload.labor_unit_price is not None:
+            item.market_labor_price = payload.labor_unit_price
+
+    if payload.norm_code is not None:
+        item.material_unit_price = None
+        item.labor_unit_price = None
+
+    if project.quote_type == QuoteType.STATE and has_price_edit:
+        item.material_unit_price = (
+            payload.material_unit_price if payload.material_unit_price is not None else state_prices["materials"]
+        )
+        item.labor_unit_price = (
+            payload.labor_unit_price if payload.labor_unit_price is not None else state_prices["labor"]
+        )
+
+    state_price_edit = project.quote_type == QuoteType.STATE and has_price_edit
+    if state_price_edit or payload.total_qty is not None or payload.norm_code is not None:
+        if state_price_edit or (
+            payload.norm_code is None and any(
+                str(row.get("code", "")).startswith("KB-")
+                for group in ("materials", "labor", "machines")
+                for row in (item.resource_breakdown or {}).get(group, [])
+            )
+        ):
+            cost_res = calculator.calculate_kb_item_costs(
+                total_qty=item.total_qty,
+                material_unit_price=item.material_unit_price if item.material_unit_price is not None else state_prices["materials"],
+                labor_unit_price=item.labor_unit_price if item.labor_unit_price is not None else state_prices["labor"],
+                machine_unit_price=state_prices["machines"],
+                item_name=item.description,
+                unit=item.unit,
+            )
+        else:
+            norm = await db.get(NormCatalog, item.norm_id) if item.norm_id else None
+            cost_res = await db.run_sync(
+                calculator.calculate_norm_costs,
+                norm=norm,
+                total_qty=item.total_qty,
+                province_code=project.province_code,
+                pricing_date=project.pricing_date,
+            )
+        calculator.store_state_cost(item, cost_res)
+    calculator.apply_quote_mode(item, project.quote_type)
+
+    await db.commit()
+    await db.refresh(item)
+    return boq_with_cad_review(item, await db.get(Drawing, item.drawing_id))
+
+
+@router.post(
+    "/boq/{boq_item_id}/copy-from-kb/{kb_item_id}",
+    response_model=BoqItemRead,
+    summary="Copy đơn giá & thông số từ Kho báo giá cũ sang dòng BOQ và tính lại thành tiền",
+)
+async def copy_boq_item_from_kb(
+    boq_item_id: UUID,
+    kb_item_id: UUID,
+    db: AsyncSession = Depends(get_async_db),
+):
+    boq_item, project = await get_boq_item_for_update(db, boq_item_id)
+
+    kb_item = await db.get(HistoricalQuoteItem, kb_item_id)
+    if kb_item is None:
+        raise HTTPException(status_code=404, detail="HistoricalQuoteItem not found.")
+
+    # Copy technical info & unit prices while strictly preserving DWG-extracted quantities
+    copied_unit = kb_item.unit or boq_item.unit
+    entity = await db.get(ExtractedEntity, boq_item.extracted_entity_id) if boq_item.extracted_entity_id else None
+    check_cad_unit(entity, copied_unit)
+    divisor = norm_quantity_divisor(copied_unit) if entity is not None else Decimal(1)
+    if entity is not None:
+        copied_unit = cad_quantity_unit(entity.entity_type, copied_unit)
+    material_price, labor_price, machine_price = (
+        (price / divisor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        for price in (kb_item.material_unit_price, kb_item.labor_unit_price, kb_item.machine_unit_price)
+    )
+    boq_item.description = kb_item.item_name
+    boq_item.specification = kb_item.specification
+    boq_item.brand_origin = kb_item.brand_origin
+    boq_item.unit = copied_unit
+    boq_item.source_kb_item_id = kb_item.id
+    boq_item.mapping_source = MappingSource.HISTORICAL_KB
+    boq_item.ai_reason = f"Copy từ báo giá cũ (KB item {kb_item.id})"
+
+    calculator = BoqCalculatorService
+    if project.quote_type == QuoteType.STATE:
+        boq_item.norm_id = None
+        boq_item.norm_unit = None
+        boq_item.norm_code = kb_item.norm_code or "HISTORICAL_KB"
+        boq_item.material_unit_price = material_price
+        boq_item.labor_unit_price = labor_price
+        cost_res = calculator.calculate_kb_item_costs(
+            total_qty=boq_item.total_qty,
+            material_unit_price=material_price,
+            labor_unit_price=labor_price,
+            machine_unit_price=machine_price,
+            item_name=kb_item.item_name,
+            unit=copied_unit,
+        )
+        calculator.store_state_cost(boq_item, cost_res)
+    else:
+        boq_item.market_material_price = material_price
+        boq_item.market_labor_price = labor_price
+
+    calculator.apply_quote_mode(boq_item, project.quote_type)
+
+    await db.commit()
+    await db.refresh(boq_item)
+    return boq_with_cad_review(boq_item, await db.get(Drawing, boq_item.drawing_id))
+
+
+def cad_export_override(project_id: UUID, drawings: list[Drawing], kind: str, confirmation: str | None):
+    blocking = []
+    for drawing in sorted(drawings, key=lambda drawing: str(drawing.id)):
+        errors = [warning for warning in drawing.warnings or [] if warning["severity"] == "error"]
+        if errors:
+            blocking.append({"drawing_id": str(drawing.id), "filename": drawing.filename, "warnings": errors})
+    if not blocking:
+        return None
+
+    confirmed_by = unquote(confirmation or "").strip()
+    if not confirmed_by or len(confirmed_by) > 128 or not confirmed_by.isprintable():
+        raise HTTPException(409, {
+            "code": "CAD_WARNINGS_UNRESOLVED",
+            "message": "Còn lỗi bản vẽ CAD chưa xử lý. Cần xác nhận rõ ràng để xuất báo giá.",
+            "drawings": blocking,
+        })
+    return CadExportOverride(project_id=project_id, export_kind=kind, confirmed_by=confirmed_by, warnings=blocking)
+
+
+async def record_cad_export_override(db: AsyncSession, event: CadExportOverride | None) -> None:
+    if event is not None:
+        db.add(event)
+        await db.commit()
+
+
+@router.get("/drawings/{drawing_id}/export-excel")
+async def export_drawing_excel(
+    drawing_id: UUID,
+    output_type: Optional[QuoteType] = Query(
+        default=None, description="Định dạng xuất: STATE | PRIVATE (mặc định theo project.quote_type)"
+    ),
+    vat_rate: float = Query(default=0.08, ge=0.0, le=0.5),
+    cad_confirmation: str | None = Header(default=None, alias="X-CAD-Warning-Override", max_length=1536),
+    db: AsyncSession = Depends(get_async_db),
+):
+    drawing = await db.get(Drawing, drawing_id)
+    if drawing is None:
+        raise HTTPException(status_code=404, detail="Drawing not found.")
+
+    project = await db.get(Project, drawing.project_id)
+    event = cad_export_override(project.id, [drawing], "drawing_excel", cad_confirmation)
+    items_res = await db.execute(
+        select(BoqItem)
+        .where(BoqItem.drawing_id == drawing_id)
+        .order_by(BoqItem.system_category, BoqItem.layer_name)
+    )
+    items = list(items_res.scalars().all())
+
+    resolved_type = output_type or project.quote_type
+    xlsx_bytes = excel_exporter_service.export_boq(
+        project=project,
+        boq_items=items,
+        output_type=resolved_type,
+        drawings_by_id={drawing.id: drawing},
+        vat_rate=vat_rate,
+    )
+    await record_cad_export_override(db, event)
+    filename = f"BOQ_{resolved_type.value}_{project.code}_{drawing.floor_name}.xlsx".replace(" ", "_")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get(
+    "/projects/{project_id}/export",
+    summary="Xuất file Excel BOQ toàn dự án theo định dạng STATE (Nhà nước) hoặc PRIVATE (Tư nhân)",
+)
+async def export_project_boq(
+    project_id: UUID,
+    output_type: Optional[QuoteType] = Query(
+        default=None,
+        description="Chọn form đầu ra: STATE (3 sheet Nhà nước) | PRIVATE (2 sheet Tư nhân). Mặc định theo project.quote_type.",
+    ),
+    vat_rate: float = Query(default=0.08, ge=0.0, le=0.5, description="Thuế suất VAT (mặc định 8%)"),
+    cad_confirmation: str | None = Header(default=None, alias="X-CAD-Warning-Override", max_length=1536),
+    db: AsyncSession = Depends(get_async_db),
+):
+    project, drawings_by_id, items = await load_project_export_data(project_id, db)
+    event = cad_export_override(project_id, list(drawings_by_id.values()), "project_excel", cad_confirmation)
+    resolved_type = output_type or project.quote_type
+    if project.work_list:
+        try:
+            items = project_quote_rows(project, items, drawings_by_id, apply_private_rules=resolved_type == QuoteType.PRIVATE)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    xlsx_bytes = excel_exporter_service.export_boq(
+        project=project,
+        boq_items=items,
+        output_type=resolved_type,
+        drawings_by_id=drawings_by_id,
+        vat_rate=vat_rate,
+        grouped_private=any(row.get("system") or row.get("group_path") or row.get("parent_row")
+                            for row in (project.work_list or [])),
+    )
+    await record_cad_export_override(db, event)
+    return project_export_response(xlsx_bytes, f"BOQ_{resolved_type.value}_{project.code}.xlsx")
+
+
+@router.post("/projects/{project_id}/commercial-export")
+async def export_commercial_quote(
+    project_id: UUID, options: CommercialQuoteOptions,
+    cad_confirmation: str | None = Header(default=None, alias="X-CAD-Warning-Override", max_length=1536),
+    db: AsyncSession = Depends(get_async_db),
+):
+    project, drawings_by_id, cad = await load_project_export_data(project_id, db)
+    event = cad_export_override(project_id, list(drawings_by_id.values()), "commercial_excel", cad_confirmation)
+    selected_sheets = set(options.sheets)
+    rows = [row for row in project.work_list or [] if row["sheet"] in selected_sheets]
+    if {row["sheet"] for row in rows} != selected_sheets:
+        raise HTTPException(422, "Phạm vi báo giá có sheet chưa được nhập.")
+    try:
+        items = project_quote_rows(project, cad, drawings_by_id, work_rows=rows, require_private_prices=True)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    xlsx_bytes = excel_exporter_service.export_boq(
+        project, items, QuoteType.PRIVATE, drawings_by_id,
+        commercial=options,
+    )
+    await record_cad_export_override(db, event)
+    return project_export_response(xlsx_bytes, f"CHAO_GIA_{project.code}.xlsx")
+
+
+async def load_project_export_data(project_id: UUID, db: AsyncSession):
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    drawings_res = await db.execute(select(Drawing).where(Drawing.project_id == project_id))
+    drawings = list(drawings_res.scalars().all())
+    drawings_by_id = {d.id: d for d in drawings}
+
+    items: list[BoqItem] = []
+    if drawings:
+        items_res = await db.execute(
+            select(BoqItem)
+            .where(BoqItem.drawing_id.in_(list(drawings_by_id.keys())))
+            .order_by(BoqItem.system_category, BoqItem.layer_name)
+        )
+        items = list(items_res.scalars().all())
+
+    return project, drawings_by_id, items
+
+
+def project_export_response(xlsx_bytes: bytes, filename: str):
+    filename = filename.replace(" ", "_")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

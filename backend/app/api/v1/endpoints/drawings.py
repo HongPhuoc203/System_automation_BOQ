@@ -1,0 +1,388 @@
+from __future__ import annotations
+
+import json
+import logging
+import tempfile
+import uuid
+from decimal import Decimal
+from pathlib import Path
+from typing import Optional
+from uuid import UUID
+
+import ezdxf
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from sqlalchemy import delete, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+
+from app.db.models import BoqItem, CadFileFormat, Drawing, DrawingStatus, NormCatalog, Project, QuoteType
+from app.db.session import get_async_db
+from app.schemas.boq import (
+    DrawingStatusRead,
+    DrawingUnitsUpdate,
+    ElevationConfigUpdate,
+    ProjectCreate,
+    ProjectModeUpdate,
+    ProjectRead,
+)
+from app.services.cad_confirmation import parse_confirmed_drawing, update_confirmed_quantities
+from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
+from app.services.cad_parser import CadParserService
+from app.services.calculator import BoqCalculatorService
+from app.services.dwg_converter import convert_dwg_to_dxf
+from app.services.storage import storage_service
+from app.workers.tasks import map_and_calculate_boq_task, process_cad_drawing_task
+
+router = APIRouter(tags=["Projects & Drawings"])
+logger = logging.getLogger(__name__)
+
+
+def open_uploaded_cad(filename: str, content: bytes, workspace: Path) -> Path:
+    path = workspace / filename
+    path.write_bytes(content)
+    if path.suffix.lower() == ".dwg":
+        return convert_dwg_to_dxf(path, workspace / "converted")
+    return path
+
+
+def validate_uploaded_cad(filename: str, content: bytes, workspace: Path) -> Path:
+    path = open_uploaded_cad(filename, content, workspace)
+    ezdxf.readfile(path)
+    return path
+
+
+@router.post(
+    "/projects",
+    response_model=ProjectRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Tạo dự án mới (chọn chế độ STATE - Nhà nước hoặc PRIVATE - Tư nhân)",
+)
+async def create_project(
+    payload: ProjectCreate,
+    db: AsyncSession = Depends(get_async_db),
+):
+    if payload.quote_type == QuoteType.STATE and (
+        "province_code" not in payload.model_fields_set
+        or not payload.province_code.strip()
+        or payload.pricing_date is None
+    ):
+        raise HTTPException(status_code=422, detail="Chọn mã tỉnh và ngày áp giá cho dự án Nhà nước.")
+    existing = await db.execute(select(Project).where(Project.code == payload.code))
+    if existing.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=409, detail=f"Project code '{payload.code}' already exists.")
+
+    data = payload.model_dump(exclude_none=True, exclude_unset=True)
+    if "province_code" in data:
+        data["province_code"] = data["province_code"].strip()
+    project = Project(**data)
+    db.add(project)
+    await db.commit()
+    await db.refresh(project)
+    return project
+
+
+@router.get("/projects", response_model=list[ProjectRead])
+async def list_projects(
+    quote_type: Optional[QuoteType] = Query(default=None),
+    db: AsyncSession = Depends(get_async_db),
+):
+    stmt = select(Project)
+    if quote_type is not None:
+        stmt = stmt.where(Project.quote_type == quote_type)
+    result = await db.execute(stmt.order_by(Project.created_at.desc()))
+    return list(result.scalars().all())
+
+
+@router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_project(project_id: UUID, db: AsyncSession = Depends(get_async_db)) -> Response:
+    # Foreign keys cascade to drawings, BOQ and project-scoped mappings.
+    await db.execute(delete(Project).where(Project.id == project_id))
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.patch("/projects/{project_id}", response_model=ProjectRead)
+async def update_project_mode(
+    project_id: UUID, payload: ProjectModeUpdate, db: AsyncSession = Depends(get_async_db)
+):
+    project = await db.get(Project, project_id, with_for_update=True)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    province = payload.province_code.strip() if payload.province_code is not None else project.province_code
+    pricing_date = payload.pricing_date or project.pricing_date
+    if not province or (payload.quote_type == QuoteType.STATE and not pricing_date):
+        raise HTTPException(status_code=422, detail="Chọn mã tỉnh và ngày áp giá cho dự án Nhà nước.")
+
+    context_changed = province != project.province_code or pricing_date != project.pricing_date
+    items = await db.scalars(
+        select(BoqItem).join(Drawing).where(Drawing.project_id == project_id).with_for_update(of=BoqItem)
+    )
+    for item in items:
+        if context_changed and item.norm_id is not None:
+            norm = await db.scalar(
+                select(NormCatalog)
+                .where(
+                    NormCatalog.norm_code == item.norm_code,
+                    NormCatalog.unit == (item.norm_unit or item.unit),
+                    NormCatalog.effective_from <= pricing_date,
+                    or_(NormCatalog.effective_to.is_(None), NormCatalog.effective_to >= pricing_date),
+                    or_(NormCatalog.province_code.is_(None), NormCatalog.province_code == province),
+                )
+                .order_by(NormCatalog.province_code.is_(None), NormCatalog.effective_from.desc())
+                .limit(1)
+            )
+            item.norm_id = norm.id if norm is not None else None
+            item.norm_unit = norm.unit if norm is not None else None
+            if norm is None:
+                item.is_approved = False
+                item.approved_by = None
+                item.approved_at = None
+            item.material_unit_price = None
+            item.labor_unit_price = None
+            cost = await db.run_sync(
+                BoqCalculatorService.calculate_norm_costs,
+                norm=norm,
+                total_qty=item.total_qty,
+                province_code=province,
+                pricing_date=pricing_date,
+            )
+            BoqCalculatorService.store_state_cost(item, cost)
+        BoqCalculatorService.apply_quote_mode(item, payload.quote_type)
+
+    project.quote_type = payload.quote_type
+    project.province_code = province
+    project.pricing_date = pricing_date
+    await db.commit()
+    await db.refresh(project)
+    return project
+
+
+@router.get("/projects/{project_id}/drawings", response_model=list[DrawingStatusRead])
+async def list_project_drawings(project_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    stmt = (
+        select(Drawing)
+        .where(Drawing.project_id == project_id)
+        .order_by(Drawing.created_at.desc())
+    )
+    result = await db.execute(stmt)
+    return list(result.scalars().all())
+
+
+@router.post("/drawings/parse-preview", summary="Bóc tách thử file DWG hoặc DXF (không cần Celery/MinIO)")
+async def parse_dxf_preview(
+    file: UploadFile = File(..., description="File .dwg hoặc .dxf để bóc tách thử nghiệm"),
+    unit_scale_override: Optional[float] = Query(
+        default=None, gt=0, allow_inf_nan=False, description="Ghi đè hệ số đổi ra mét (VD: 0.001 nếu vẽ mm)"
+    ),
+):
+    if not file.filename or Path(file.filename).suffix.lower() not in {".dxf", ".dwg"}:
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file .dwg hoặc .dxf.")
+
+    content = await file.read()
+    try:
+        with tempfile.TemporaryDirectory(prefix="cad_preview_") as tmpdir:
+            tmp_path = await run_in_threadpool(open_uploaded_cad, Path(file.filename).name, content, Path(tmpdir))
+            parsed = await run_in_threadpool(CadParserService().parse_dxf_file, tmp_path, unit_scale_override)
+    except CAD_INPUT_ERRORS as exc:
+        logger.exception("CAD preview failed for %s", file.filename)
+        raise HTTPException(422, CAD_INPUT_ERROR_MESSAGE) from exc
+
+    return {
+        "filename": file.filename,
+        "insunits": parsed.insunits,
+        "unit_scale_to_m": parsed.unit_scale_to_m,
+        "layers_found": parsed.layers_found,
+        "stats": parsed.stats,
+        "warnings": parsed.warnings,
+        "blocks": [
+            {
+                "layer_name": b.layer_name,
+                "block_name": b.block_name,
+                "quantity_count": b.quantity_count,
+                "nearest_text": b.nearest_text,
+                "nearest_text_distance_m": b.nearest_text_distance_m,
+                "attributes": b.attributes,
+            }
+            for b in parsed.block_aggregates
+        ],
+        "polylines": [
+            {
+                "layer_name": p.layer_name,
+                "segment_count": p.segment_count,
+                "total_length_m": float(p.total_length_m),
+                "nearest_text": p.nearest_text,
+                "nearest_text_distance_m": p.nearest_text_distance_m,
+                "bbox_m": p.bbox_m,
+            }
+            for p in parsed.polyline_aggregates
+        ],
+        "render_json_preview": {
+            "bounds_m": parsed.render_json["bounds_m"],
+            "blocks_count": len(parsed.render_json["blocks"]),
+            "polylines_count": len(parsed.render_json["polylines"]),
+            "texts_count": len(parsed.render_json["texts"]),
+        },
+    }
+
+
+@router.post("/drawings/upload", response_model=DrawingStatusRead, status_code=status.HTTP_202_ACCEPTED)
+async def upload_drawing(
+    project_id: UUID = Form(...),
+    floor_name: str = Form(default="Tầng 1"),
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_async_db),
+):
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Missing filename.")
+
+    ext = Path(file.filename).suffix.lower()
+    if ext not in {".dxf", ".dwg"}:
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file .dwg hoặc .dxf.")
+
+    file_format = CadFileFormat.DWG if ext == ".dwg" else CadFileFormat.DXF
+    drawing_id = uuid.uuid4()
+    raw_bytes = await file.read()
+    raw_s3_key = f"drawings/{drawing_id}/raw/{Path(file.filename).name}"
+    dxf_s3_key = raw_s3_key
+    with tempfile.TemporaryDirectory(prefix="cad_upload_") as tmpdir:
+        try:
+            dxf_path = await run_in_threadpool(validate_uploaded_cad, Path(file.filename).name, raw_bytes, Path(tmpdir))
+        except CAD_INPUT_ERRORS as exc:
+            logger.exception("CAD upload rejected for %s", file.filename)
+            raise HTTPException(422, CAD_INPUT_ERROR_MESSAGE) from exc
+
+        await run_in_threadpool(storage_service.upload_bytes, raw_s3_key, raw_bytes)
+        if file_format == CadFileFormat.DWG:
+            dxf_s3_key = f"drawings/{drawing_id}/converted/{dxf_path.name}"
+            await run_in_threadpool(storage_service.upload_file, dxf_s3_key, dxf_path, content_type="application/dxf")
+
+    drawing = Drawing(
+        id=drawing_id,
+        project_id=project.id,
+        floor_name=floor_name,
+        filename=Path(file.filename).name,
+        file_format=file_format,
+        raw_s3_key=raw_s3_key,
+        dxf_s3_key=dxf_s3_key,
+        status=DrawingStatus.PENDING,
+        elevation_config={
+            "ceiling_height_m": str(project.default_ceiling_height_m),
+            "fixture_mounting_height_m": "2.800",
+            "switch_height_m": str(project.default_switch_height_m),
+            "socket_height_m": str(project.default_socket_height_m),
+            "panel_height_m": str(project.default_panel_height_m),
+        },
+    )
+    db.add(drawing)
+    await db.commit()
+
+    task = process_cad_drawing_task.delay(str(drawing.id))
+    drawing.celery_task_id = task.id
+    await db.commit()
+    await db.refresh(drawing)
+    return drawing
+
+
+@router.get("/drawings/{drawing_id}/status", response_model=DrawingStatusRead)
+async def get_drawing_status(drawing_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    drawing = await db.get(Drawing, drawing_id)
+    if drawing is None:
+        raise HTTPException(status_code=404, detail="Drawing not found.")
+    return drawing
+
+
+@router.patch("/drawings/{drawing_id}/units", response_model=DrawingStatusRead)
+async def confirm_drawing_units(
+    drawing_id: UUID, payload: DrawingUnitsUpdate, db: AsyncSession = Depends(get_async_db),
+):
+    drawing = await db.get(Drawing, drawing_id)
+    if drawing is None:
+        raise HTTPException(404, "Không tìm thấy bản vẽ.")
+    project = await db.get(Project, drawing.project_id, with_for_update=True)
+    drawing = await db.get(Drawing, drawing_id, with_for_update=True, populate_existing=True)
+    if project is None or drawing is None:
+        raise HTTPException(404, "Không tìm thấy bản vẽ.")
+    if drawing.status != DrawingStatus.CALCULATED:
+        raise HTTPException(409, "Chờ bản vẽ tính xong trước khi xác nhận đơn vị.")
+    if drawing.units_confirmed == payload.units_confirmed:
+        return drawing
+    dxf_key = drawing.dxf_s3_key or (drawing.raw_s3_key if drawing.file_format == CadFileFormat.DXF else None)
+    if not dxf_key:
+        raise HTTPException(409, "Không tìm thấy DXF đã chuyển đổi để tính lại khối lượng.")
+
+    try:
+        parsed = await run_in_threadpool(parse_confirmed_drawing, dxf_key, payload.units_confirmed)
+    except CAD_INPUT_ERRORS as exc:
+        logger.exception("Could not remeasure drawing %s", drawing_id)
+        raise HTTPException(422, CAD_INPUT_ERROR_MESSAGE) from exc
+    try:
+        await update_confirmed_quantities(db, drawing, project, parsed)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+    render_key = f"drawings/{drawing.id}/render-units-{payload.units_confirmed}.json"
+    await run_in_threadpool(storage_service.upload_json, render_key, parsed.render_json)
+    drawing.render_json_s3_key = render_key
+    drawing.insunits = parsed.insunits
+    drawing.units_confirmed = payload.units_confirmed
+    drawing.unit_scale_to_m = Decimal(str(parsed.unit_scale_to_m))
+    drawing.parse_summary = parsed.stats
+    drawing.warnings = parsed.warnings
+    await db.commit()
+    await db.refresh(drawing)
+    return drawing
+
+
+@router.patch("/drawings/{drawing_id}/elevations", response_model=DrawingStatusRead)
+async def update_drawing_elevations(
+    drawing_id: UUID,
+    payload: ElevationConfigUpdate,
+    db: AsyncSession = Depends(get_async_db),
+):
+    drawing = await db.get(Drawing, drawing_id)
+    if drawing is None:
+        raise HTTPException(status_code=404, detail="Drawing not found.")
+
+    drawing.elevation_config = {
+        "ceiling_height_m": str(payload.ceiling_height_m),
+        "fixture_mounting_height_m": str(payload.fixture_mounting_height_m),
+        "switch_height_m": str(payload.switch_height_m),
+        "socket_height_m": str(payload.socket_height_m),
+        "panel_height_m": str(payload.panel_height_m),
+    }
+    await db.commit()
+
+    if payload.recalculate_immediately and drawing.status in {
+        DrawingStatus.PARSED,
+        DrawingStatus.MAPPED,
+        DrawingStatus.CALCULATED,
+    }:
+        task = map_and_calculate_boq_task.delay(str(drawing.id))
+        drawing.celery_task_id = task.id
+        drawing.status = DrawingStatus.MAPPING
+        await db.commit()
+
+    await db.refresh(drawing)
+    return drawing
+
+
+@router.get("/drawings/{drawing_id}/render-json")
+async def get_drawing_render_json(drawing_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    drawing = await db.get(Drawing, drawing_id)
+    if drawing is None:
+        raise HTTPException(status_code=404, detail="Drawing not found.")
+    if not drawing.render_json_s3_key:
+        raise HTTPException(status_code=409, detail="Render JSON is not ready yet.")
+
+    raw = storage_service.get_bytes(drawing.render_json_s3_key)
+    payload = json.loads(raw.decode("utf-8"))
+    payload["warnings"] = drawing.warnings
+    return payload

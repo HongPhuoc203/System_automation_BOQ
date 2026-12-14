@@ -1,0 +1,402 @@
+# Accuracy changelog
+
+## Phase 1 — Version control baseline
+
+### Files changed
+
+- `.gitignore` ignores local secrets, dependencies, caches, Docker volume data, database dumps, and generated quote workbooks.
+- `.env.example` uses placeholders for PostgreSQL, MinIO, and model-provider credentials. Both database URLs use the PostgreSQL password placeholder.
+- `docs/CHANGELOG_ACCURACY.md` records the baseline and verification results.
+
+### Tests
+
+No tests were added for version-control setup.
+
+`backend> ..\.venv\Scripts\python.exe -m pytest`
+
+```text
+collected 21 items
+====================== 21 passed, 13 warnings in 10.17s =======================
+```
+
+`frontend> node .\node_modules\typescript\bin\tsc --noEmit` emitted no diagnostics. The shell recorded `tsc --noEmit exit: 0`. The installed compiler was invoked directly because the workspace lacks a Windows `tsc.cmd` shim.
+
+### Verification and assumptions
+
+- Read audit sections B.2, B.5, G.3, and I.2 and checked the relevant code paths in the working tree. Several cited line numbers have shifted.
+- Verified that `.env` is ignored. The credential scan covered the snapshot candidates and looked for configured provider keys and common credential formats. PostgreSQL and MinIO retain their existing local-development defaults in the application and Compose configuration.
+- Treated the root quote workbooks and `exports/` as generated output. Retained the synthetic DXFs for reproducibility.
+- The nine project CAD and Excel files under `docs/BG`, `docs/BN`, and `docs/Vin` remain available locally.
+- This phase covers version control only. CAD guardrails and calculation fixes are pending their respective phases.
+
+### Snapshot
+
+no VCS, snapshot zip made by the user
+
+Initialization left an empty repository with no commits. The `.git` directory was left for the user.
+
+## Phase 2 — CAD guardrails
+
+### Files changed
+
+- `backend/app/services/cad_warnings.py` implements all seven deterministic detectors and holds their thresholds.
+- `backend/app/services/cad_parser.py` collects warning evidence and returns warnings with the CAD results.
+- `backend/app/services/cad_input.py` defines the shared CAD input failure handling.
+- `backend/app/services/cad_confirmation.py` remeasures existing BOQ lengths with the confirmed unit and retains manual totals and unit prices.
+- `backend/app/api/v1/endpoints/drawings.py` validates uploads, previews DWG/DXF, exposes warnings, and accepts unit confirmation.
+- `backend/app/api/v1/endpoints/boq.py` applies existing BOQ review and approval rules and guards final Excel downloads.
+- `backend/app/workers/tasks.py` persists warnings, uses confirmed units, and reuses the validated DWG conversion.
+- `backend/app/db/models.py` stores drawing warnings, the selected unit, and export override events.
+- `backend/app/schemas/boq.py` exposes drawing warnings, unit confirmation, and the BOQ review flag.
+- `backend/alembic/versions/20261213_0004_cad_guardrails.py` adds the schema with a downgrade.
+- `frontend/src/components/CadWarningsPanel.tsx` groups warnings by code and provides the unit selector.
+- `frontend/src/components/DrawingSidebar.tsx` shows CAD preview warnings and input errors.
+- `frontend/src/components/CadCanvasViewer.tsx` highlights the layer or block named by a warning when present in the preview geometry.
+- `frontend/src/components/BoqTable.tsx` marks quantities that need review and requires unit confirmation for approval.
+- `frontend/src/app/page.tsx` connects the warning panel, canvas focus, and BOQ refresh.
+- `frontend/src/lib/api.ts` sends unit confirmations and prompts for a named final-export override.
+- `frontend/src/lib/types.ts` defines the warning and confirmation response types.
+- `backend/tests/test_cad_guardrails.py` adds 16 regression cases covering all audit scenarios, negatives, and the API and worker paths.
+- `backend/tests/fixtures/bad_drawings/generate.py` generates the synthetic DXFs with ezdxf.
+- `backend/tests/fixtures/bad_drawings/mixed_layers.dxf` reproduces counted wall geometry and skipped lights.
+- `backend/tests/fixtures/bad_drawings/nested_blocks.dxf` reproduces omitted apartment block contents.
+- `backend/tests/fixtures/bad_drawings/exploded_dashes.dxf` reproduces a route measured without its gaps.
+- `backend/tests/fixtures/bad_drawings/duplicate_geometry.dxf` reproduces coincident devices and lines.
+- `backend/tests/fixtures/bad_drawings/metres_declared_mm.dxf` reproduces metres declared as millimetres.
+- `backend/tests/fixtures/bad_drawings/mm_declared_inches.dxf` reproduces millimetres declared as inches.
+- `backend/tests/fixtures/bad_drawings/corrupted.dxf` reproduces unreadable CAD input.
+- `backend/tests/fixtures/bad_drawings/architecture_only.dxf` reproduces an architectural drawing with zero BOQ output.
+- `backend/tests/fixtures/bad_drawings/clean.dxf` verifies zero warnings for a clean M&E drawing.
+- `docs/CHANGELOG_ACCURACY.md` records the checks, migration, and project drawing results.
+
+### Tests and verification
+
+The focused suite ran before the implementation and again after it. The clean fixture returned an empty warning list. The corruption tests asserted HTTP 422 in preview and upload. Actual pytest summaries:
+
+```text
+======================= 16 failed, 29 warnings in 9.91s =======================
+======================= 16 passed, 31 warnings in 7.59s =======================
+```
+
+Full suite `backend> ..\.venv\Scripts\python.exe -m pytest` and TypeScript `frontend> node .\node_modules\typescript\bin\tsc --noEmit --incremental false`:
+
+```text
+====================== 37 passed, 35 warnings in 13.83s =======================
+tsc --noEmit exit: 0
+```
+
+Alembic generated both directions as SQL. The migration also ran against PostgreSQL in an isolated schema inside a rolled-back transaction. Actual output:
+
+```text
+PostgreSQL upgrade: legacy defaults, warning storage and audit insert verified.
+PostgreSQL downgrade: original drawing row retained and guardrail schema removed.
+Verification schema rolled back.
+```
+
+### Project drawing results
+
+All six DWGs under `docs/` were converted and checked through the local parse-preview endpoint. Each response was HTTP 200. The preview wrote no project data. Counts are warning entries per code and file.
+
+| Drawing | Declared extent (m) | `UNITS_SUSPECT` | `EXPLODED_DASHED` | `DUPLICATE_GEOMETRY` | `UNEXPANDED_BLOCKS` | `LAYER_ZERO_OR_SUSPECT` | `DOMAIN_MISMATCH` | `EMPTY_RESULT` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BG · `CN1-2F New layout - A1 - Rev 12026.11.21.dwg` | 4300.1237 | 1 | 0 | 7 | 145 | 3 | 0 | 0 |
+| BN · `DIEN  16.07.26.dwg` | 4109.4583 | 1 | 2 | 10 | 53 | 2 | 0 | 0 |
+| BN · `NUOC 16.07.26.dwg` | 4228.0869 | 1 | 0 | 7 | 23 | 3 | 0 | 0 |
+| Vin · `DCHY.TT.DD-VTK-SH1.BL14-KT-1101_MB.dwg` | 2448.1501 | 1 | 0 | 0 | 8 | 1 | 0 | 0 |
+| Vin · `DCHY.TT.DD-VTK-SH1.BL14-KT-2001_MD.dwg` | 4707.9405 | 1 | 0 | 0 | 47 | 1 | 1 | 0 |
+| Vin · `DCHY.TT.DD-VTK-SH1.BL14-KT-3001_MC.dwg` | 2393.3601 | 1 | 0 | 0 | 8 | 0 | 0 | 0 |
+
+All six converted files declared millimetres (`$INSUNITS=4`) and exceeded 2,000 m across their recognised geometry. No alternative among mm, cm and m produced a plausible extent, so the warnings ask the user to check a known dimension without naming a suggested unit.
+
+```text
+Conversion and detector failures: 0
+corrupted.dxf | HTTP 422 | Không đọc được tệp CAD. Kiểm tra định dạng DWG/DXF hoặc xuất lại bản vẽ rồi thử lại.
+```
+
+### Assumptions and limits
+
+- The inch ambiguity rule flags a 100-drawing-unit grid when the declared inch extent is at least 200 m and the millimetre interpretation is 3–100 m. The standard plausible extent is 3–2,000 m. The declared scale stays in use until explicit confirmation.
+- The dashed fixture has 19 visible internal gaps, for an estimated shortfall of 3.8 m. End gaps require a reference dimension. Duplicate geometry remains in the quantities. Layer-name heuristics cannot reliably identify a wall drawn as a line on an M&E layer.
+- `DOMAIN_MISMATCH` detected one of the three Vin architectural drawings. The other two are misses against the audit's classification. `UNEXPANDED_BLOCKS` can flag ordinary symbols built from lines or polylines. The initial thresholds were used for the real drawings.
+- All drawings require explicit unit confirmation before CAD quantities can be approved, including drawings with a plausible header. A later manual BOQ approval can clear layer or block review for that row.
+- Confirmation waits for completed BOQ processing and remeasures from the stored DXF. If the layer and block aggregates no longer match, the API asks for review and re-extraction. Existing drawings receive warnings when they are parsed again or their units are confirmed.
+- An export override records the supplied name, time, export type, and the outstanding drawing errors. The app has no authenticated identity to attach to the confirmation. Draft work-list downloads stay available.
+- The shared database was left on its existing schema. The verified downgrade target is `20261210_0003`. Downgrading removes warning, unit confirmation, and override records. Quantities recalculated before downgrade retain the values saved at confirmation.
+- Frontend verification was the TypeScript check. Phase 3 calculation changes are pending.
+
+### Snapshot
+
+no VCS, snapshot zip made by the user
+
+## Phase 2.5 — Drawing extents and separate views
+
+### Read-only diagnosis
+
+The six user-supplied conversions in `docs/dxf` all declared millimetres (`$INSUNITS=4`). The full box uses the same recognized entity types and layer rules as Phase 2. An INSERT contributes its insertion point. The diagnostic cluster grid uses the larger 5th–95th percentile centre span divided by 48, with eight-neighbour connectivity. Candidate groups need eight entities and at least 3% of the recognized geometry. Cluster bounds use the 5th percentiles of lower edges and 95th percentiles of upper edges. This is evidence of spatial groups, and their contents still need visual review.
+
+| Drawing | Entities | Full bounding box (mm) | Densest bounding box (mm) | Dense candidate groups |
+| --- | ---: | --- | --- | ---: |
+| BG CN1-2F | 15,129 | (-1,433,115.271, -386,264.347, 2,867,008.474, 363,313.443) | (388,817.131, 35,698.138, 432,529.793, 51,437.638) | 4 |
+| Vin KT-1101 | 71 | (-16,000.055, -465,459.314, 2,432,150.000, 66.833) | (2,312,345.005, -414,338.960, 2,354,021.001, -257,376.001) | 1 |
+| Vin KT-2001 | 707 | (-2,327,940.522, -495,128.622, 2,380,000.000, 76,428.053) | (2,315,191.950, -468,145.029, 2,330,541.950, -449,905.887) | 2 |
+| Vin KT-3001 | 39 | (-13,360.115, -378,592.600, 2,380,000.000, 0.000) | (2,302,836.273, -297,713.580, 2,352,463.431, -243,261.212) | 1 |
+| BN DIEN | 5,374 | (-860,421.015, -4,094,012.156, 767,927.850, 15,446.172) | (509,620.972, -1,459,001.097, 563,222.297, -1,455,656.402) | 2 |
+| BN NUOC | 1,223 | (-766,899.468, -4,358,159.230, 1,003,263.900, -130,072.292) | (944,880.369, -1,654,101.043, 997,389.741, -1,634,146.357) | 5 |
+
+Each cluster box uses the coordinate order `(min X, min Y, max X, max Y)`. Each farthest entity is ranked by the distance between its box centre and the median centre of the densest group. Added span is the extra width and height when that one entity is unioned with the dense box. These marginal spans overlap. The four full-box boundary handles identify the extrema directly.
+
+<details><summary>BG CN1-2F · CN1-2F New layout - A1 - Rev 12026.11.21.dxf</summary>
+
+Cluster centre (401,875.444, 45,163.116) mm. Diagnostic cell width 4,826.048 mm.
+
+| Cluster | Entities | Bounding box (mm) | Width × height (mm) |
+| ---: | ---: | --- | --- |
+| 1 | 10,285 | (388,817.131, 35,698.138, 432,529.793, 51,437.638) | (43,712.661, 15,739.500) |
+| 2 | 2,896 | (536,700.671, 11,878.976, 606,222.695, 39,066.412) | (69,522.024, 27,187.436) |
+| 3 | 618 | (544,092.475, 241,167.913, 569,193.942, 271,539.057) | (25,101.466, 30,371.144) |
+| 4 | 609 | (381,326.503, 241,669.496, 405,842.621, 268,180.360) | (24,516.118, 26,510.864) |
+
+| Rank | Handle | Type | Layer | Block | Entity bounds (mm) | Distance (mm) | Added span (mm) |
+| ---: | --- | --- | --- | --- | --- | ---: | --- |
+| 1 | `3183BC` | INSERT | `A-PARTITION` | `B C 22 3o` | (2,867,008.474, -386,011.044, 2,867,008.474, -386,011.044) | 2,502,557.094 | (2,434,478.681, 421,709.183) |
+| 2 | `3183FB` | INSERT | `A-PARTITION` | `B C 22 3o` | (2,867,008.474, -383,191.044, 2,867,008.474, -383,191.044) | 2,502,072.769 | (2,434,478.681, 418,889.183) |
+| 3 | `3183BB` | INSERT | `A-PARTITION` | `B C 22 3o` | (2,864,188.474, -386,011.044, 2,864,188.474, -386,011.044) | 2,499,779.313 | (2,431,658.681, 421,709.183) |
+| 4 | `3183FA` | INSERT | `A-PARTITION` | `B C 22 3o` | (2,864,188.474, -383,191.044, 2,864,188.474, -383,191.044) | 2,499,294.449 | (2,431,658.681, 418,889.183) |
+| 5 | `318552` | INSERT | `A-PARTITION` | `B C 22 3o` | (-1,433,115.271, -386,011.044, -1,433,115.271, -386,011.044) | 1,884,967.395 | (1,821,932.402, 421,709.183) |
+| 6 | `31844A` | INSERT | `qh-dat cay xanh cach ly_h` | `b tim truc cn5` | (1,293,200.821, 273,371.678, 1,293,200.821, 273,371.678) | 920,076.124 | (860,671.028, 221,934.039) |
+| 7 | `31851A` | LWPOLYLINE | `A-TEXT` | — | (1,271,660.098, 11,862.161, 1,273,900.096, 12,419.280) | 871,530.489 | (841,370.303, 23,835.978) |
+| 8 | `31850C` | HATCH | `A-HATCH` | — | (1,271,440.098, 7,454.161, 1,271,660.098, 8,454.161) | 870,470.281 | (839,130.305, 28,243.978) |
+| 9 | `31850D` | LWPOLYLINE | `A-Tuong` | — | (1,271,440.098, 7,454.161, 1,271,660.098, 8,454.161) | 870,470.281 | (839,130.305, 28,243.978) |
+| 10 | `318510` | LWPOLYLINE | `A-HATCH` | — | (1,271,440.098, 8,454.161, 1,271,660.098, 9,454.161) | 870,428.108 | (839,130.305, 27,243.978) |
+
+| Full-box edge | Handle | Type | Layer | Block | Added span (mm) |
+| --- | --- | --- | --- | --- | --- |
+| min-x | `318552` | INSERT | `A-PARTITION` | `B C 22 3o` | (1,821,932.402, 421,709.183) |
+| min-y | `31831E` | INSERT | `A-TRUC` | `CS2` | (89,793.212, 421,962.485) |
+| max-x | `3183FB` | INSERT | `A-PARTITION` | `B C 22 3o` | (2,434,478.681, 418,889.183) |
+| max-y | `30AC28` | INSERT | `qh-dat cay xanh cach ly_h` | `b tim truc cn5` | (590,913.717, 311,875.805) |
+
+</details>
+
+<details><summary>Vin KT-1101 · DCHY.TT.DD-VTK-SH1.BL14-KT-1101_MB.dxf</summary>
+
+Cluster centre (2,351,150.000, -354,500.000) mm. Diagnostic cell width 49,068.087 mm.
+
+| Cluster | Entities | Bounding box (mm) | Width × height (mm) |
+| ---: | ---: | --- | --- |
+| 1 | 39 | (2,312,345.005, -414,338.960, 2,354,021.001, -257,376.001) | (41,675.996, 156,962.960) |
+
+| Rank | Handle | Type | Layer | Block | Entity bounds (mm) | Distance (mm) | Added span (mm) |
+| ---: | --- | --- | --- | --- | --- | ---: | --- |
+| 1 | `F7B3B` | INSERT | `@CHỈ GIỚI XÂY DỰNG` | `DGDFGDFG` | (-16,000.055, 66.833, -16,000.055, 66.833) | 2,393,557.399 | (2,328,345.060, 257,442.833) |
+| 2 | `FC7DA` | INSERT | `0` | `tudien` | (-15,544.048, -895.648, -15,544.048, -895.648) | 2,392,964.010 | (2,327,889.053, 256,480.352) |
+| 3 | `FBCA6` | INSERT | `@CHỈ GIỚI XÂY DỰNG` | `DGDFGDFG` | (-4,000.055, 66.833, -4,000.055, 66.833) | 2,381,690.454 | (2,316,345.060, 257,442.833) |
+| 4 | `FC7D9` | INSERT | `0` | `tudien` | (-3,544.048, -895.648, -3,544.048, -895.648) | 2,381,096.407 | (2,315,889.053, 256,480.352) |
+| 5 | `FF1F8` | INSERT | `0` | `0.cot bl14` | (0.000, 0.000, 0.000, 0.000) | 2,377,725.083 | (2,312,345.005, 257,376.001) |
+| 6 | `FC9E6` | INSERT | `0` | `wip` | (1,554.043, -0.001, 1,554.043, -0.001) | 2,376,188.421 | (2,310,790.962, 257,375.999) |
+| 7 | `E7AEF` | INSERT | `DD_SH1-MB nguon$0$@block mau nha` | `SH1.3` | (962,454.879, -396,460.000, 962,454.879, -396,460.000) | 1,389,328.895 | (1,349,890.126, 0.000) |
+| 8 | `E6D99` | INSERT | `DD_SH1-MB nguon$0$@block mau nha` | `DD_SH1-MB nguon$0$SH1.2` | (1,004,454.879, -411,740.000, 1,004,454.879, -411,740.000) | 1,347,911.038 | (1,307,890.126, 0.000) |
+| 9 | `E7B2C` | INSERT | `DD_SH1-MB nguon$0$@block mau nha` | `DD_SH1-MB nguon$0$SH1.2` | (1,109,905.052, -411,740.000, 1,109,905.052, -411,740.000) | 1,242,564.058 | (1,202,439.954, 0.000) |
+| 10 | `E7B6E` | INSERT | `DD_SH1-MB nguon$0$@block mau nha` | `SH1.3` | (1,171,795.921, -396,460.000, 1,171,795.921, -396,460.000) | 1,180,100.287 | (1,140,549.085, 0.000) |
+
+| Full-box edge | Handle | Type | Layer | Block | Added span (mm) |
+| --- | --- | --- | --- | --- | --- |
+| min-x | `F7B3B` | INSERT | `@CHỈ GIỚI XÂY DỰNG` | `DGDFGDFG` | (2,328,345.060, 257,442.833) |
+| min-y | `DBEBA` | LWPOLYLINE | `KT-NetThay` | — | (77,461.982, 89,235.213) |
+| max-x | `E70AA` | INSERT | `DD_SH1-MB nguon$0$@block mau nha` | `SH1.3` | (78,128.999, 0.000) |
+| max-y | `FBCA6` | INSERT | `@CHỈ GIỚI XÂY DỰNG` | `DGDFGDFG` | (2,316,345.060, 257,442.833) |
+
+</details>
+
+<details><summary>Vin KT-2001 · DCHY.TT.DD-VTK-SH1.BL14-KT-2001_MD.dxf</summary>
+
+Cluster centre (2,324,847.557, -460,877.029) mm. Diagnostic cell width 3,809.981 mm.
+
+| Cluster | Entities | Bounding box (mm) | Width × height (mm) |
+| ---: | ---: | --- | --- |
+| 1 | 438 | (2,315,191.950, -468,145.029, 2,330,541.950, -449,905.887) | (15,350.000, 18,239.143) |
+| 2 | 179 | (2,339,389.915, -404,078.570, 2,355,674.915, -382,677.823) | (16,285.000, 21,400.747) |
+
+| Rank | Handle | Type | Layer | Block | Entity bounds (mm) | Distance (mm) | Added span (mm) |
+| ---: | --- | --- | --- | --- | --- | ---: | --- |
+| 1 | `F94A9` | INSERT | `2.md can goc shg3$0$DD_SH1-MD nguon$0$KT-Betong` | `2.md can goc shg3$0$DD_SH1-MD nguon$0$A$C776D57EE` | (-2,327,940.522, -467,456.769, -2,327,940.522, -467,456.769) | 4,652,792.731 | (4,643,132.472, 0.000) |
+| 2 | `FFD3E` | INSERT | `DD_SH23-MC nguon$0$KT-NetKhuat` | `fghfghfg` | (-140,654.784, 76,428.053, -140,654.784, 76,428.053) | 2,523,370.472 | (2,455,846.734, 526,333.940) |
+| 3 | `FFD3F` | INSERT | `DD_SH23-MC nguon$0$KT-NetKhuat` | `fghfghfg` | (-128,654.784, 76,428.053, -128,654.784, 76,428.053) | 2,511,646.967 | (2,443,846.734, 526,333.940) |
+| 4 | `FFDC7` | INSERT | `@tuong` | `tudiennnnnn` | (0.000, 0.000, 0.000, 0.000) | 2,370,089.407 | (2,315,191.950, 449,905.887) |
+| 5 | `E965A` | INSERT | `DD_SH1-MD nguon$0$@block mau nha` | `sh1.1` | (2,337,150.000, -251,745.951, 2,337,150.000, -251,745.951) | 209,492.621 | (6,608.050, 198,159.936) |
+| 6 | `E9623` | INSERT | `DD_SH1-MD nguon$0$@block mau nha` | `sh1.1` | (2,337,150.000, -251,745.951, 2,337,150.000, -251,745.951) | 209,492.621 | (6,608.050, 198,159.936) |
+| 7 | `E9624` | INSERT | `DD_SH1-MD nguon$0$@block mau nha` | `sh1.1` | (2,325,150.000, -251,745.951, 2,325,150.000, -251,745.951) | 209,131.297 | (0.000, 198,159.936) |
+| 8 | `E8E5E` | LWPOLYLINE | `DD_SH1-MD nguon$0$KT-NetTruc` | — | (2,349,150.000, -269,599.146, 2,349,150.000, -244,669.399) | 205,187.036 | (18,608.050, 205,236.488) |
+| 9 | `E8E5F` | LWPOLYLINE | `DD_SH1-MD nguon$0$KT-NetTruc` | — | (2,343,150.000, -269,599.146, 2,343,150.000, -244,669.399) | 204,563.170 | (12,608.050, 205,236.488) |
+| 10 | `E8E60` | LWPOLYLINE | `DD_SH1-MD nguon$0$KT-NetTruc` | — | (2,337,150.000, -269,599.146, 2,337,150.000, -244,669.399) | 204,113.844 | (6,608.050, 205,236.488) |
+
+| Full-box edge | Handle | Type | Layer | Block | Added span (mm) |
+| --- | --- | --- | --- | --- | --- |
+| min-x | `F94A9` | INSERT | `2.md can goc shg3$0$DD_SH1-MD nguon$0$KT-Betong` | `2.md can goc shg3$0$DD_SH1-MD nguon$0$A$C776D57EE` | (4,643,132.472, 0.000) |
+| min-y | `DC203` | LWPOLYLINE | `KT-NetThay` | — | (84,830.509, 256,945.799) |
+| max-x | `DC203` | LWPOLYLINE | `KT-NetThay` | — | (84,830.509, 256,945.799) |
+| max-y | `FFD3E` | INSERT | `DD_SH23-MC nguon$0$KT-NetKhuat` | `fghfghfg` | (2,455,846.734, 526,333.940) |
+
+</details>
+
+<details><summary>Vin KT-3001 · DCHY.TT.DD-VTK-SH1.BL14-KT-3001_MC.dxf</summary>
+
+Cluster centre (2,325,896.394, -265,784.201) mm. Diagnostic cell width 48,999.629 mm.
+
+| Cluster | Entities | Bounding box (mm) | Width × height (mm) |
+| ---: | ---: | --- | --- |
+| 1 | 33 | (2,302,836.273, -297,713.580, 2,352,463.431, -243,261.212) | (49,627.158, 54,452.368) |
+
+| Rank | Handle | Type | Layer | Block | Entity bounds (mm) | Distance (mm) | Added span (mm) |
+| ---: | --- | --- | --- | --- | --- | ---: | --- |
+| 1 | `E9742` | INSERT | `DD_LK1A-MC nguon$0$KT-Betong` | `VSVSVSV` | (-13,360.115, -122.366, -13,360.115, -122.366) | 2,354,293.360 | (2,316,196.388, 243,138.847) |
+| 2 | `E973E` | INSERT | `DD_LK1A-MC nguon$0$KT-Betong` | `VSVSVSV` | (-1,119.734, -103.179, -1,119.734, -103.179) | 2,342,133.742 | (2,303,956.007, 243,158.034) |
+| 3 | `E8B95` | INSERT | `DD_SH1-MC nguon$0$KT-Dim` | `4.mat cat qua cua cuon a1 a.d` | (0.000, 0.000, 0.000, 0.000) | 2,341,032.950 | (2,302,836.273, 243,261.212) |
+| 4 | `E93F2` | INSERT | `DD_SH1-MC nguon$0$KT-Dim` | `4.mat cat qua cua cuon a2 d.a` | (0.000, 0.000, 0.000, 0.000) | 2,341,032.950 | (2,302,836.273, 243,261.212) |
+| 5 | `E980F` | INSERT | `DD_SH1-MC nguon$0$KT-Dim` | `dfgg` | (0.000, 0.000, 0.000, 0.000) | 2,341,032.950 | (2,302,836.273, 243,261.212) |
+| 6 | `E2595` | INSERT | `DD_LK1A-MC nguon$0$KT-Betong` | `VSVSVSV` | (4,628.178, -122.366, 4,628.178, -122.366) | 2,336,420.839 | (2,298,208.094, 243,138.847) |
+| 7 | `E4C51` | INSERT | `0` | `DD_SH1-MC$0$Text Tenbanve` | (2,352,072.600, -297,728.504, 2,352,072.600, -297,728.504) | 41,299.302 | (0.000, 14.924) |
+| 8 | `DFC61` | INSERT | `DD_SH1-MC nguon$0$KT-NetTruc` | `DD_SH1-MC nguon$0$CAO DO sh5M2` | (2,302,836.273, -293,280.461, 2,302,836.273, -293,280.461) | 35,886.118 | (0.000, 0.000) |
+| 9 | `DC203` | LWPOLYLINE | `KT-NetThay` | — | (2,278,616.409, -378,592.600, 2,380,000.000, -219,929.659) | 33,650.337 | (51,756.433, 104,210.574) |
+| 10 | `E44BC` | INSERT | `0` | `DD_SH1-MC$0$Text Tenbanve` | (2,318,399.395, -297,703.630, 2,318,399.395, -297,703.630) | 32,788.031 | (0.000, 0.000) |
+
+| Full-box edge | Handle | Type | Layer | Block | Added span (mm) |
+| --- | --- | --- | --- | --- | --- |
+| min-x | `E9742` | INSERT | `DD_LK1A-MC nguon$0$KT-Betong` | `VSVSVSV` | (2,316,196.388, 243,138.847) |
+| min-y | `DC203` | LWPOLYLINE | `KT-NetThay` | — | (51,756.433, 104,210.574) |
+| max-x | `DC203` | LWPOLYLINE | `KT-NetThay` | — | (51,756.433, 104,210.574) |
+| max-y | `E8B95` | INSERT | `DD_SH1-MC nguon$0$KT-Dim` | `4.mat cat qua cua cuon a1 a.d` | (2,302,836.273, 243,261.212) |
+
+</details>
+
+<details><summary>BN DIEN · DIEN  16.07.26.dxf</summary>
+
+Cluster centre (528,289.316, -1,457,368.772) mm. Diagnostic cell width 8,636.441 mm.
+
+| Cluster | Entities | Bounding box (mm) | Width × height (mm) |
+| ---: | ---: | --- | --- |
+| 1 | 4,144 | (509,620.972, -1,459,001.097, 563,222.297, -1,455,656.402) | (53,601.325, 3,344.695) |
+| 2 | 228 | (698,079.967, -1,387,943.502, 753,879.286, -1,375,553.244) | (55,799.319, 12,390.258) |
+
+| Rank | Handle | Type | Layer | Block | Entity bounds (mm) | Distance (mm) | Added span (mm) |
+| ---: | --- | --- | --- | --- | --- | ---: | --- |
+| 1 | `1B781D` | INSERT | `0` | `mbbepccc` | (403,706.309, -4,093,801.735, 403,706.309, -4,093,801.735) | 2,639,374.868 | (105,914.663, 2,634,800.638) |
+| 2 | `1B7823` | INSERT | `0` | `mbbepccc` | (588,298.554, -4,094,012.156, 588,298.554, -4,094,012.156) | 2,637,326.192 | (25,076.256, 2,635,011.058) |
+| 3 | `1406DA` | INSERT | `cat1` | `dien 1` | (-194,560.189, 0.000, -194,560.189, 0.000) | 1,626,786.754 | (704,181.161, 1,455,656.402) |
+| 4 | `142994` | INSERT | `DAY DIEN` | `mang t1` | (44,718.361, 15,446.172, 44,718.361, 15,446.172) | 1,550,169.257 | (464,902.612, 1,471,102.574) |
+| 5 | `13E35C` | INSERT | `cat1` | `dien 1` | (10,900.484, 0.000, 10,900.484, 0.000) | 1,546,484.705 | (498,720.489, 1,455,656.402) |
+| 6 | `146DB7` | INSERT | `cat1` | `dien 1` | (103,962.024, 0.000, 103,962.024, 0.000) | 1,517,885.828 | (405,658.948, 1,455,656.402) |
+| 7 | `14676B` | INSERT | `DAY DIEN` | `mang t1` | (246,352.539, 15,446.172, 246,352.539, 15,446.172) | 1,499,557.336 | (263,268.433, 1,471,102.574) |
+| 8 | `14676C` | INSERT | `DAY DIEN` | `dent1` | (175,309.003, -0.000, 175,309.003, -0.000) | 1,499,506.198 | (334,311.970, 1,455,656.402) |
+| 9 | `14202D` | INSERT | `cat1` | `dien 1` | (204,238.351, 0.000, 204,238.351, 0.000) | 1,492,961.073 | (305,382.621, 1,455,656.402) |
+| 10 | `147246` | INSERT | `DAY DIEN` | `mang t1` | (340,315.877, 15,446.172, 340,315.877, 15,446.172) | 1,484,761.891 | (169,305.096, 1,471,102.574) |
+
+| Full-box edge | Handle | Type | Layer | Block | Added span (mm) |
+| --- | --- | --- | --- | --- | --- |
+| min-x | `139BAC` | INSERT | `i_Thay` | `MBTANG222` | (1,370,041.987, 323,332.357) |
+| min-y | `1B7823` | INSERT | `0` | `mbbepccc` | (25,076.256, 2,635,011.058) |
+| max-x | `14D783` | LWPOLYLINE | `A-Light` | — | (204,705.553, 71,424.777) |
+| max-y | `147246` | INSERT | `DAY DIEN` | `mang t1` | (169,305.096, 1,471,102.574) |
+
+</details>
+
+<details><summary>BN NUOC · NUOC 16.07.26.dxf</summary>
+
+Cluster centre (953,378.554, -1,644,914.011) mm. Diagnostic cell width 20,070.068 mm.
+
+| Cluster | Entities | Bounding box (mm) | Width × height (mm) |
+| ---: | ---: | --- | --- |
+| 1 | 492 | (944,880.369, -1,654,101.043, 997,389.741, -1,634,146.357) | (52,509.372, 19,954.686) |
+| 2 | 249 | (837,445.936, -1,640,787.504, 865,306.142, -1,632,005.051) | (27,860.206, 8,782.453) |
+| 3 | 149 | (306,989.793, -1,719,859.060, 327,469.646, -1,714,342.800) | (20,479.853, 5,516.260) |
+| 4 | 71 | (180,561.291, -1,791,698.573, 244,138.161, -1,744,048.340) | (63,576.870, 47,650.233) |
+| 5 | 58 | (27,244.773, -1,681,279.083, 115,597.144, -1,632,412.493) | (88,352.371, 48,866.590) |
+
+| Rank | Handle | Type | Layer | Block | Entity bounds (mm) | Distance (mm) | Added span (mm) |
+| ---: | --- | --- | --- | --- | --- | ---: | --- |
+| 1 | `1B77BF` | INSERT | `0` | `mbbepccc` | (392,063.388, -4,358,159.230, 392,063.388, -4,358,159.230) | 2,770,699.251 | (552,816.981, 2,704,058.187) |
+| 2 | `14FDF8` | INSERT | `DAY DIEN` | `CAPNUOCLANH` | (104,353.933, -130,123.236, 104,353.933, -130,123.236) | 1,736,500.475 | (840,526.436, 1,504,023.121) |
+| 3 | `14A1D6` | INSERT | `i_Thay` | `MBTANGHAM` | (-754,076.460, -1,391,251.811, -754,076.460, -1,391,251.811) | 1,726,194.409 | (1,698,956.829, 242,894.546) |
+| 4 | `159C63` | INSERT | `i_ThietBi` | `MB DH 4T TC 220 co dien$0$XI` | (-766,899.468, -1,654,066.927, -766,899.468, -1,654,066.927) | 1,720,302.372 | (1,711,779.837, 0.000) |
+| 5 | `15D0AD` | INSERT | `DAY DIEN` | `thoatbc1` | (194,800.497, -130,072.292, 194,800.497, -130,072.292) | 1,694,162.360 | (750,079.872, 1,504,074.064) |
+| 6 | `1578B2` | INSERT | `DAY DIEN` | `thoat san` | (173,484.947, -162,772.694, 173,484.947, -162,772.694) | 1,674,806.532 | (771,395.422, 1,471,373.662) |
+| 7 | `14BDC6` | INSERT | `i_Thay` | `MBTANGHAM` | (-658,059.045, -1,391,251.811, -658,059.045, -1,391,251.811) | 1,631,280.371 | (1,602,939.414, 242,894.546) |
+| 8 | `156489` | INSERT | `i_ThietBi` | `MB DH 4T TC 220 co dien$0$XI` | (-660,507.776, -1,654,066.927, -660,507.776, -1,654,066.927) | 1,613,912.285 | (1,605,388.145, 0.000) |
+| 9 | `177470` | INSERT | `i_Thay` | `MBTANGHAM` | (-556,444.906, -1,391,251.811, -556,444.906, -1,391,251.811) | 1,530,983.799 | (1,501,325.275, 242,894.546) |
+| 10 | `14F8BB` | INSERT | `i_Thay` | `MBTANG222` | (-542,646.120, -1,391,251.811, -542,646.120, -1,391,251.811) | 1,517,377.454 | (1,487,526.489, 242,894.546) |
+
+| Full-box edge | Handle | Type | Layer | Block | Added span (mm) |
+| --- | --- | --- | --- | --- | --- |
+| min-x | `159C63` | INSERT | `i_ThietBi` | `MB DH 4T TC 220 co dien$0$XI` | (1,711,779.837, 0.000) |
+| min-y | `1B77BF` | INSERT | `0` | `mbbepccc` | (552,816.981, 2,704,058.187) |
+| max-x | `174173` | INSERT | `0` | `A$C246F4AFD` | (5,874.159, 0.000) |
+| max-y | `15D0AD` | INSERT | `DAY DIEN` | `thoatbc1` | (750,079.872, 1,504,074.064) |
+
+</details>
+
+Distant INSERTs set at least one full-box edge in every file. The BN drawings both have a remote `mbbepccc` insertion on layer `0` at the minimum Y edge, adding about 2.64 km in DIEN and 2.70 km in NUOC relative to their dense boxes. BG has wide-ranging partition inserts, and the Vin files include remote boundary or reference inserts. Dense groups are present in BG, BN DIEN, BN NUOC and Vin KT-2001. The recognized content in Vin KT-1101 and KT-3001 formed one significant group each. No fixture or project drawing changed during diagnosis.
+
+### Files changed
+
+- `backend/app/services/cad_plan_extents.py` computes trimmed bounds, spatial clusters, and gaps in drawing units.
+- `backend/app/services/cad_warnings.py` uses the representative extent to check the declared unit and emits `MULTIPLE_PLAN_VIEWS` with bounds and counts for separated groups that contribute quantities.
+- `backend/tests/test_cad_guardrails.py` reproduces the stray-geometry unit error and verifies that separate views warn while their quantities are still summed.
+- `docs/CHANGELOG_ACCURACY.md` records the pre-change diagnosis and detector verification.
+
+### Thresholds
+
+| New setting | Value | Reason |
+| --- | ---: | --- |
+| Trim per end | 5% | Reduce the influence of isolated extreme centres and bounding edges. |
+| Grid subdivisions | 48 | Use the larger trimmed centre span to set a cell width in drawing units. This keeps clustering independent of the declared unit. |
+| Minimum unit cluster size | 3 entities | Use a supported cluster as the representative extent. Fall back to the trimmed overall extent when no cluster qualifies. A single entity retains its own extent. |
+| Minimum cluster share | 3% | Require a cluster to represent a measurable share of the recognized geometry. |
+| Minimum view cluster size | 8 entities | Suppress tiny groups of stray entities and symbols. A qualifying view also needs a nonzero span and at least one counted entity. |
+| Minimum gap in cell widths | 2 | Allow space between recognizable clusters before treating them as separate views. |
+| Minimum gap relative to the smaller cluster's longest side | 25% | Require separation to be meaningful relative to the view sizes. The larger of the two gap requirements is used. |
+
+The clustering uses the diagnostic grid and support thresholds shown before code changes. The 3–2,000 m plausibility range and the inch ambiguity thresholds are the same as in Phase 2. The unit read from the file still controls scaling until the user explicitly confirms a unit.
+
+### Test results
+
+The focused pytest run selected the two new tests and the two existing bad-unit fixtures. The old detector failed both new tests and passed both bad-unit fixtures. After the change all four passed. The full suite followed.
+
+```text
+========== 2 failed, 2 passed, 14 deselected, 17 warnings in 18.49s ===========
+================ 4 passed, 14 deselected, 17 warnings in 8.46s ================
+====================== 39 passed, 39 warnings in 20.68s =======================
+tsc --noEmit exit: 0
+```
+
+Commands were `python -m pytest tests/test_cad_guardrails.py -k 'unrelated_far_entities or dense_views or suspect_units_do_not_change' --tb=short --disable-warnings`, `python -m pytest`, and `node .\node_modules\typescript\bin\tsc --noEmit --incremental false`.
+
+### Real drawing verification
+
+The baseline run on the supplied DXFs reproduced the Phase 2 counts, including six unit warnings. The rerun used the same six files with the new detector. Every parse used the declared millimetre scale of `0.001`. The representative extents below are the longest sides of the diagnostic dense boxes, rounded to two decimals.
+
+| Drawing | Representative extent (m) | `UNITS_SUSPECT` | `MULTIPLE_PLAN_VIEWS` | `EXPLODED_DASHED` | `DUPLICATE_GEOMETRY` | `UNEXPANDED_BLOCKS` | `LAYER_ZERO_OR_SUSPECT` | `DOMAIN_MISMATCH` | `EMPTY_RESULT` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BG CN1-2F | 43.71 | 0 | 1 | 0 | 7 | 145 | 3 | 0 | 0 |
+| BN DIEN | 53.60 | 0 | 1 | 2 | 10 | 53 | 2 | 0 | 0 |
+| BN NUOC | 52.51 | 0 | 1 | 0 | 7 | 23 | 3 | 0 | 0 |
+| Vin KT-1101 | 156.96 | 0 | 0 | 0 | 0 | 8 | 1 | 0 | 0 |
+| Vin KT-2001 | 18.24 | 0 | 1 | 0 | 0 | 47 | 1 | 1 | 0 |
+| Vin KT-3001 | 54.45 | 0 | 0 | 0 | 0 | 8 | 0 | 0 | 0 |
+
+| Drawing with `MULTIPLE_PLAN_VIEWS` | Reported cluster width × height in m, with counted entities in parentheses |
+| --- | --- |
+| BG CN1-2F | 43.7127 × 15.7395 (10,258), 69.5220 × 27.1874 (154), 25.1015 × 30.3711 (90), 24.5161 × 26.5109 (90) |
+| BN DIEN | 53.6013 × 3.3447 (3,157), 55.7993 × 12.3903 (99) |
+| BN NUOC | 52.5094 × 19.9547 (289), 20.4799 × 5.5163 (38), 63.5769 × 47.6502 (5), 88.3524 × 48.8666 (9) |
+| Vin KT-2001 | 15.3500 × 18.2391 (22), 16.2850 × 21.4007 (5) |
+
+### Limits and scope
+
+- Spatial clusters can be plan views, details, schedules, or other dense geometry. The detector cannot identify their drafting purpose. I verified which clusters contribute measured entities and did not independently reproduce the audit's 36-versus-10 toilet count.
+- The benchmark used the user-supplied DXFs directly. It checked the parser and did not perform a new DWG conversion or update stored drawing records. No region cropping, quantity changes, or database migrations were needed for this phase.
+- Phase 3 remains pending.
+
+### Snapshot
+
+no VCS, snapshot zip made by the user
+
