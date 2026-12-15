@@ -400,3 +400,69 @@ The baseline run on the supplied DXFs reproduced the Phase 2 counts, including s
 
 no VCS, snapshot zip made by the user
 
+## Phase 3 — Vertical drops and repeatable BOQ calculation
+
+### Files changed
+
+- `backend/tests/test_boq_accuracy.py` reproduces multiplied vertical drops, loss of protected rows on concurrent reruns, and duplicate CAD upload.
+- `backend/app/core/config.py` defines the proximity tolerance, `CAD_VERTICAL_ASSOCIATION_TOLERANCE_M`, with a default of 0.15 m.
+- `backend/app/services/cad_parser.py` collects measured geometry across the full drawing before the preview caps and records the nearest-layer associations.
+- `backend/app/services/cad_vertical.py` finds the nearest measured layer and reports unresolved devices.
+- `backend/app/workers/tasks.py` persists associations, locks the drawing during calculation, and updates existing BOQ rows by drawing, layer, and block.
+- `backend/app/services/calculator.py` reuses the existing vertical formulas and recalculates machine fields while retaining manual quantities and prices. The TODO references the unused elevation fields in audit B.2.
+- `backend/app/services/cad_confirmation.py` recomputes associations and vertical quantities when the user changes the confirmed unit.
+- `backend/app/db/models.py` adds the uniqueness constraints, raw file hash, and manual edit markers.
+- `backend/app/api/v1/endpoints/boq.py` records explicit quantity and price edits, including a price set to zero.
+- `backend/app/api/v1/endpoints/drawings.py` rejects duplicate raw SHA-256 uploads in the same project and records the recalculation status before enqueueing.
+- `backend/alembic/versions/20261215_0005_boq_accuracy.py` ranks, archives and merges legacy duplicates, with an upgrade and downgrade.
+- `docs/CHANGELOG_ACCURACY.md` records the implementation, verification, and checkpoints.
+
+### Behavior and assumptions
+
+- The nearest route is selected by physical distance from each insertion point across the full measured geometry. Coincident segments on one layer count once per device. A tie across different layers, no route within tolerance, or a nearest layer outside the supported lighting and socket categories leaves that device's vertical contribution at zero and emits `VERTICAL_UNDETERMINED`. Cluster membership plays no role.
+- Old drawings without cached associations are reparsed from their stored DXF when available. If the DXF or matching geometry is unavailable, the affected devices get the same review warning. Recalculating a drawing retains its existing BOQ IDs, manual values, links, and approval. An existing BOQ key that is missing from the extraction requires review before recalculation.
+- Duplicate uploads return HTTP 409 with the previously used filename. Legacy drawings without a stored digest are compared using their saved raw files. If a legacy source cannot be read, the upload returns HTTP 503 so the duplicate check cannot silently pass.
+- The parser aggregates one row per drawing, layer, and block. `NULLS NOT DISTINCT` ensures that a polyline layer with a null block name is also unique. Existing drawing uploads are kept, including any duplicates that predate file hashing.
+
+### Tests and PostgreSQL rehearsal
+
+`python -m pytest tests/test_boq_accuracy.py --tb=short --disable-warnings` ran before and after the fixes. In the synthetic drawing the old task added 1.6 m to each of `DAY_DEN`, `KT_GHI_CHU`, and `i_Dut`. The new task measures 1.2 m on `DAY_DEN` and zero on the other two layers, and reports one unmatched device. The current baseline worker's existing project lock serialized the synthetic task calls and the row count held at nine. The reproduced failure was the replacement of an approved row and its ID. The upgrade was also exercised against seeded duplicates.
+
+```text
+======================= 3 failed, 11 warnings in 8.52s =======================
+======================= 3 passed, 11 warnings in 6.97s ========================
+====================== 42 passed, 41 warnings in 14.35s =======================
+tsc --noEmit exit: 0
+```
+
+The full pytest suite grew from 39 to 42 tests. The same Python line-trace method over `backend/app` measured a gain of 2.64 percentage points. The TypeScript command was `node .\node_modules\typescript\bin\tsc --noEmit --incremental false`.
+
+```text
+Backend app line trace coverage: 3983/6215 (64.09%)
+Backend app line trace coverage: 4222/6327 (66.73%)
+```
+
+Both SQL directions were generated offline. After presenting the merge plan, I rehearsed the SQL and ran two concurrent task calls against a temporary PostgreSQL 16.16 database containing synthetic data.
+
+```text
+Preflight aborted for conflicting edits and a linked duplicate.
+Upgrade kept the approved edited ID, archived 2 duplicates, and rejected duplicate NULL-block keys and file hashes.
+Two concurrent PostgreSQL-backed task runs left 9 rows with the edited quantity, price, approval and ID intact.
+Downgrade restored both archived IDs and removed Phase 3 schema additions.
+Isolated PostgreSQL instance stopped.
+```
+
+### Migration and rollback
+
+Upgrade `20261215_0005` prefers rows with manual quantity or price, approval, or other protected edits. It then prefers a linked row and uses timestamps and the row ID to break remaining ties. It aborts on conflicting protected values or a linked candidate that would be deleted. It archives the complete losing rows in `boq_removed_duplicates_0005` before adding the constraints. The shared database has not been migrated.
+
+The downgrade target is `20261213_0004`. The downgrade drops both constraints, restores archived rows and their IDs, and removes the new columns and archive. Recalculation or upload actions taken after the upgrade keep their database effects. A downgrade may fail if referenced drawings were deleted after the upgrade.
+
+### Unverified comparison
+
+The per-layer before/after totals for `PRJ-BN-2026` remain unverified. The configured local PostgreSQL port refused a connection. The `projects` data in the December 8 backup contains two rows and no match for `PRJ-BN-2026`. The requested production comparison needs a reachable read-only database or a snapshot that contains the project. The amended scope skips the outlier-quantity measurement. [PostgreSQL custom archive reader](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/bin/pg_dump/pg_backup_custom.c)
+
+### Local checkpoints
+
+- `dc16d7e98f157ceca3bc0050ec2273bff0a4922d` — `test: reproduce BOQ accuracy regressions`
+- `ec05481750b531c774d3e6157a9124551e2aae64` — `fix: associate vertical drops and preserve BOQ recalculations`
