@@ -167,6 +167,7 @@ class Project(TimestampMixin, Base):
 # ==============================================================================
 class Drawing(TimestampMixin, Base):
     __tablename__ = "drawings"
+    __table_args__ = (UniqueConstraint("project_id", "content_sha256", name="uq_drawings_project_content"),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -182,6 +183,7 @@ class Drawing(TimestampMixin, Base):
 
     # Object storage (MinIO) keys
     raw_s3_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    content_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     dxf_s3_key: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     render_json_s3_key: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     excel_s3_key: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
@@ -384,6 +386,9 @@ class UnitPrice(TimestampMixin, Base):
 # ==============================================================================
 class BoqItem(TimestampMixin, Base):
     __tablename__ = "boq_items"
+    __table_args__ = (UniqueConstraint(
+        "drawing_id", "layer_name", "block_name", name="uq_boq_drawing_layer_block", postgresql_nulls_not_distinct=True,
+    ),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -437,10 +442,12 @@ class BoqItem(TimestampMixin, Base):
         Numeric(14, 4), nullable=False, default=Decimal("0.0000")
     )
     calculation_formula: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    user_modified_quantity: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     # Đơn giá áp dụng (khi copy từ Historical KB hoặc nhập trực tiếp)
     material_unit_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 2), nullable=True)
     labor_unit_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 2), nullable=True)
+    user_set_unit_price: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     # Nhóm Tư nhân: đơn giá thị trường & thương mại
     market_material_price: Mapped[Decimal] = mapped_column(
@@ -497,6 +504,13 @@ class BoqItem(TimestampMixin, Base):
     @property
     def unit_mapping_needs_review(self) -> bool:
         return self.norm_id is None and bool((self.resource_breakdown or {}).get("previous_unit_mapping"))
+
+    @property
+    def has_manual_quantity(self) -> bool:
+        return bool(
+            self.user_modified_quantity or (self.calculation_formula or "").startswith("Chỉnh tay")
+            or (self.total_qty is not None and self.total_qty != self.horizontal_qty + self.vertical_qty)
+        )
 
 
 # ==============================================================================

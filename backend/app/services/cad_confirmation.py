@@ -1,20 +1,21 @@
 from __future__ import annotations
 
-from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import BoqItem, Drawing, ExtractedEntity, NormCatalog, Project
+from app.core.config import settings
+from app.db.models import BoqItem, Drawing, EntityType, ExtractedEntity, Project
 from app.services.cad_parser import CadParserService, ParsedCadResult
+from app.services.cad_vertical import drawing_drop_points
 from app.services.cad_warnings import warning_applies
-from app.services.calculator import BoqCalculatorService
+from app.services.calculator import BoqCalculatorService, ElevationConfig
 from app.services.storage import storage_service
 
 
-def parse_confirmed_drawing(dxf_key: str, unit: int) -> ParsedCadResult:
+def parse_confirmed_drawing(dxf_key: str, unit: int | None) -> ParsedCadResult:
     with TemporaryDirectory(prefix="cad_units_") as directory:
         path = Path(directory) / "drawing.dxf"
         storage_service.download_to_file(dxf_key, path)
@@ -39,7 +40,9 @@ async def update_confirmed_quantities(
         key = (entity.layer_name, entity.block_name)
         if key in blocks:
             block = blocks[key]
-            entity.geometry_meta = {**entity.geometry_meta, "sample_points_m": block.sample_points_m}
+            entity.geometry_meta = {**entity.geometry_meta, "sample_points_m": block.sample_points_m,
+                                    "vertical_layer_counts": block.vertical_layer_counts,
+                                    "vertical_tolerance_m": settings.CAD_VERTICAL_ASSOCIATION_TOLERANCE_M}
             entity.nearest_text_distance_m = block.nearest_text_distance_m
         else:
             line = lines[key]
@@ -49,43 +52,22 @@ async def update_confirmed_quantities(
             entity.geometry_meta = {**entity.geometry_meta, "bbox_m": line.bbox_m}
             entity.nearest_text_distance_m = line.nearest_text_distance_m
 
+    drop_points, vertical_warnings = drawing_drop_points(entities)
+    parsed.warnings.extend(vertical_warnings)
+    elevations = ElevationConfig.for_drawing(drawing, project)
     for item in items:
         line = lines.get((item.layer_name, item.block_name))
-        if line is not None and line.total_length_m != item.horizontal_qty:
-            await _update_length(db, item, project, line.total_length_m)
-            item.is_approved = False
+        if line is not None:
+            quantities = BoqCalculatorService.calculate_vertical_and_total(
+                entity_type=EntityType.POLYLINE.value, system_category=item.system_category,
+                quantity_count=line.segment_count, horizontal_length_m=line.total_length_m, elevations=elevations,
+                drop_points_count=drop_points[item.layer_name], layer_name=item.layer_name, nearest_text=line.nearest_text,
+            )
+            if (item.horizontal_qty, item.vertical_qty) != (quantities.horizontal_qty, quantities.vertical_qty):
+                await db.run_sync(BoqCalculatorService.refresh_boq_quantities, item=item, project=project, quantities=quantities)
+                item.is_approved = False
         if any(warning_applies(warning, item.layer_name, item.block_name) for warning in parsed.warnings):
             item.is_approved = False
         if item.is_approved is False:
             item.approved_at = None
             item.approved_by = None
-
-
-async def _update_length(db: AsyncSession, item: BoqItem, project: Project, length: Decimal) -> None:
-    old_calculated = item.horizontal_qty + item.vertical_qty
-    manual_quantity = (item.calculation_formula or "").startswith("Chỉnh tay") or item.total_qty != old_calculated
-    item.horizontal_qty = length
-    if manual_quantity:
-        return
-
-    calculator = BoqCalculatorService
-    breakdown = item.resource_breakdown or {}
-    groups = ("materials", "labor", "machines")
-    direct_pricing = any(str(row.get("code", "")).startswith("KB-") for group in groups for row in breakdown.get(group, []))
-    if direct_pricing:
-        material, labor, machine = (calculator.state_unit_price(item, group) for group in groups)
-
-    item.total_qty = length + item.vertical_qty
-    item.calculation_formula = f"{length}m (ngang) + {item.vertical_qty}m (đứng) = {item.total_qty}m"
-    if direct_pricing:
-        cost = calculator.calculate_kb_item_costs(
-            item.total_qty, material, labor, item.description, item.unit, machine,
-        )
-    else:
-        norm = await db.get(NormCatalog, item.norm_id) if item.norm_id else None
-        cost = await db.run_sync(
-            calculator.calculate_norm_costs, norm=norm, total_qty=item.total_qty,
-            province_code=project.province_code, pricing_date=project.pricing_date,
-        )
-    calculator.store_state_cost(item, cost)
-    calculator.apply_quote_mode(item, project.quote_type)

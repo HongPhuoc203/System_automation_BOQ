@@ -8,7 +8,7 @@ from typing import Any, Optional, Sequence
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from app.db.models import BoqItem, NormCatalog, QuoteType, SystemCategory, UnitPrice
+from app.db.models import BoqItem, Drawing, NormCatalog, Project, QuoteType, SystemCategory, UnitPrice
 from app.services.units import norm_quantity_divisor
 
 
@@ -20,6 +20,7 @@ class ElevationConfig:
     fixture_mounting_height_m: Decimal = Decimal("2.800")
     switch_height_m: Decimal = Decimal("1.400")
     socket_height_m: Decimal = Decimal("0.400")
+    # TODO(audit B.2): Apply panel_height_m and floor_height_m when routing rules support them.
     panel_height_m: Decimal = Decimal("1.600")
 
     @classmethod
@@ -35,6 +36,16 @@ class ElevationConfig:
             socket_height_m=Decimal(str(data.get("socket_height_m", "0.400"))),
             panel_height_m=Decimal(str(data.get("panel_height_m", "1.600"))),
         )
+
+    @classmethod
+    def for_drawing(cls, drawing: Drawing, project: Project) -> "ElevationConfig":
+        defaults = {
+            "ceiling_height_m": project.default_ceiling_height_m,
+            "switch_height_m": project.default_switch_height_m,
+            "socket_height_m": project.default_socket_height_m,
+            "panel_height_m": project.default_panel_height_m,
+        }
+        return cls.from_dict(drawing.elevation_config or {key: value for key, value in defaults.items() if value is not None})
 
 
 @dataclass(slots=True)
@@ -140,6 +151,38 @@ class BoqCalculatorService:
         if not item.total_qty:
             return Decimal("0.00")
         return (cost / item.total_qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    @classmethod
+    def refresh_boq_quantities(cls, db: Session, item: BoqItem, project: Project, quantities: QuantityCalcResult) -> None:
+        manual_quantity = item.has_manual_quantity
+        groups = ("materials", "labor", "machines")
+        breakdown = item.resource_breakdown or {}
+        direct_pricing = item.material_unit_price is not None or item.labor_unit_price is not None or any(
+            str(row.get("code", "")).startswith("KB-") for group in groups for row in breakdown.get(group, [])
+        )
+        if direct_pricing:
+            material, labor, machine = (cls.state_unit_price(item, group) for group in groups)
+
+        item.horizontal_qty = quantities.horizontal_qty
+        item.vertical_qty = quantities.vertical_qty
+        if not manual_quantity:
+            item.total_qty = quantities.total_qty
+            item.calculation_formula = quantities.formula
+        elif item.user_modified_quantity is not True:
+            item.user_modified_quantity = True
+
+        if direct_pricing:
+            cost = cls.calculate_kb_item_costs(
+                total_qty=item.total_qty, item_name=item.description, unit=item.unit,
+                material_unit_price=item.material_unit_price if item.material_unit_price is not None else material,
+                labor_unit_price=item.labor_unit_price if item.labor_unit_price is not None else labor,
+                machine_unit_price=machine,
+            )
+        else:
+            norm = db.get(NormCatalog, item.norm_id) if item.norm_id else None
+            cost = cls.calculate_norm_costs(db, norm, item.total_qty, project.province_code, project.pricing_date)
+        cls.store_state_cost(item, cost)
+        cls.apply_quote_mode(item, project.quote_type)
 
     @staticmethod
     def apply_quote_mode(item: BoqItem, quote_type: QuoteType) -> None:

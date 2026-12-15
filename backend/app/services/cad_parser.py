@@ -16,6 +16,7 @@ from rtree import index as rtree_index
 from shapely.geometry import LineString, Point, Polygon
 
 from app.core.config import settings
+from app.services.cad_vertical import associate_layers
 from app.services.cad_warnings import (
     DEFAULT_CAD_WARNING_CONFIG,
     INSUNITS_TO_METERS,
@@ -326,6 +327,7 @@ class BlockAggregate:
     nearest_text_distance_m: Optional[float] = None
     attributes: dict[str, Any] = field(default_factory=dict)
     sample_points_m: list[list[float]] = field(default_factory=list)
+    vertical_layer_counts: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -452,6 +454,8 @@ class CadParserService:
 
         render_polylines: list[dict[str, Any]] = []
         render_blocks: list[dict[str, Any]] = []
+        placements = []
+        measured_routes = []
         layers_seen: set[str] = set()
         xref_blocks_skipped = 0
         legend_blocks_skipped = 0
@@ -494,6 +498,7 @@ class CadParserService:
                     continue
 
                 warning_detector.observe_insert(entity, layer_name, block_name)
+                placements.append((layer_name, block_name, Point(x_m, y_m)))
                 layers_seen.add(layer_name)
                 attribs = self._extract_insert_attribs(entity, style_fonts)
                 attrib_summary = self._summarize_attribs(attribs)
@@ -550,9 +555,11 @@ class CadParserService:
                         continue
                     seg_len_m = float(clipped.length)
                     centroid = clipped.centroid
+                    measured_routes.append((layer_name, clipped))
                 else:
                     seg_len_m = float(line_geom_m.length)
                     centroid = line_geom_m.centroid
+                    measured_routes.append((layer_name, line_geom_m))
 
                 warning_detector.observe_line(entity, raw_layer, layer_name, line_geom_m, seg_len_m, architectural_layer)
                 layers_seen.add(layer_name)
@@ -596,6 +603,7 @@ class CadParserService:
                 )
 
         # 3. Build deterministic aggregates
+        vertical_layers = associate_layers(placements, measured_routes, settings.CAD_VERTICAL_ASSOCIATION_TOLERANCE_M)
         block_aggregates: list[BlockAggregate] = []
         for (layer_name, block_name), data in sorted(block_buckets.items()):
             if data["attrib_texts"]:
@@ -620,6 +628,7 @@ class CadParserService:
                     nearest_text_distance_m=avg_dist,
                     attributes=attrs_serialized,
                     sample_points_m=data["points_m"],
+                    vertical_layer_counts=dict(vertical_layers[layer_name, block_name]),
                 )
             )
 

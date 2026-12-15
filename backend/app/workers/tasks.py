@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import delete, select
 
+from app.core.config import settings
 from app.db.models import (
     BoqItem,
     CadFileFormat,
@@ -19,8 +20,10 @@ from app.db.models import (
 )
 from app.db.session import SyncSessionLocal
 from app.services.ai_mapper import AiNormMapperService
+from app.services.cad_confirmation import parse_confirmed_drawing
 from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
 from app.services.cad_parser import CadParserService
+from app.services.cad_vertical import drawing_drop_points
 from app.services.calculator import BoqCalculatorService, ElevationConfig
 from app.services.dwg_converter import convert_dwg_to_dxf
 from app.services.storage import storage_service
@@ -97,7 +100,9 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                             nearest_text=blk.nearest_text,
                             nearest_text_distance_m=blk.nearest_text_distance_m,
                             attributes=blk.attributes,
-                            geometry_meta={"sample_points_m": blk.sample_points_m},
+                            geometry_meta={"sample_points_m": blk.sample_points_m,
+                                           "vertical_layer_counts": blk.vertical_layer_counts,
+                                           "vertical_tolerance_m": settings.CAD_VERTICAL_ASSOCIATION_TOLERANCE_M},
                         )
                     )
 
@@ -155,133 +160,106 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
         if drawing is None:
             return {"status": "NOT_FOUND", "drawing_id": drawing_id}
 
-        project = db.get(Project, drawing.project_id)
+        # Keep the same Project -> Drawing lock order as unit confirmation and BOQ edits.
+        project = db.get(Project, drawing.project_id, with_for_update=True)
         if project is None:
             return {"status": "PROJECT_NOT_FOUND", "drawing_id": drawing_id}
+        drawing = db.get(Drawing, drawing_uuid, with_for_update=True, populate_existing=True)
+        if drawing is None:
+            return {"status": "NOT_FOUND", "drawing_id": drawing_id}
+        if drawing.status in {DrawingStatus.PENDING, DrawingStatus.CONVERTING, DrawingStatus.PARSING}:
+            return {"status": drawing.status.value, "drawing_id": drawing_id}
 
         try:
             drawing.status = DrawingStatus.MAPPING
-            db.commit()
-            db.refresh(project, with_for_update=True)
+            entities = list(db.scalars(select(ExtractedEntity).where(ExtractedEntity.drawing_id == drawing.id)))
+            existing_rows = list(db.scalars(
+                select(BoqItem).where(BoqItem.drawing_id == drawing.id)
+            ))
+            items = {(item.layer_name, item.block_name): item for item in existing_rows}
+            entity_keys = {(entity.layer_name, entity.block_name) for entity in entities}
+            if len(items) != len(existing_rows) or len(entity_keys) != len(entities) or items.keys() - entity_keys:
+                raise ValueError("Đối tượng CAD đã thay đổi hoặc trùng khóa. Cần kiểm tra các dòng BOQ trước khi tính lại.")
 
-            entities = list(
-                db.execute(
-                    select(ExtractedEntity).where(ExtractedEntity.drawing_id == drawing.id)
-                )
-                .scalars()
-                .all()
-            )
-
-            elevations = ElevationConfig.from_dict(
-                drawing.elevation_config
-                or {
-                    "ceiling_height_m": str(project.default_ceiling_height_m),
-                    "switch_height_m": str(project.default_switch_height_m),
-                    "socket_height_m": str(project.default_socket_height_m),
-                    "panel_height_m": str(project.default_panel_height_m),
-                }
-            )
+            elevations = ElevationConfig.for_drawing(drawing, project)
 
             mapper = AiNormMapperService()
-            db.execute(delete(BoqItem).where(BoqItem.drawing_id == drawing.id))
+            for entity in entities:
+                key = (entity.layer_name, entity.block_name)
+                item = items.get(key)
+                if item is None:
+                    norm, norm_code, source, system, confidence, reason = mapper.map_entity(
+                        db=db, entity=entity, project_id=project.id, pricing_date=project.pricing_date,
+                        province_code=project.province_code,
+                    )
+                    item = BoqItem(
+                        drawing_id=drawing.id, system_category=system, layer_name=entity.layer_name,
+                        block_name=entity.block_name,
+                        description=norm.name if norm is not None else (
+                            f"{entity.layer_name} | {entity.block_name or 'Dây/Ống'} | {entity.nearest_text or ''}".strip(" |")
+                        ),
+                        norm_id=norm.id if norm is not None else None, norm_unit=norm.unit if norm is not None else None,
+                        norm_code=norm_code, mapping_source=source, ai_confidence=confidence, ai_reason=reason,
+                        unit=cad_quantity_unit(entity.entity_type, norm.unit if norm is not None else None),
+                    )
+                    db.add(item)
+                    items[key] = item
+                entity.system_category = item.system_category
+                item.extracted_entity_id = entity.id
 
-            # Estimate drop point count from lighting/socket block counts for linear wiring
-            total_lighting_blocks = sum(
-                e.quantity_count
-                for e in entities
-                if e.entity_type == EntityType.BLOCK
-                and any(
-                    k in f"{e.layer_name} {e.block_name or ''}".lower()
-                    for k in ("light", "den", "chieu_sang", "chieu sang", "switch", "cong_tac", "cong tac", "công tắc", "ct")
-                )
-            )
-            total_socket_blocks = sum(
-                e.quantity_count
-                for e in entities
-                if e.entity_type == EntityType.BLOCK
-                and any(k in f"{e.layer_name} {e.block_name or ''}".lower() for k in ("socket", "power", "o_cam", "o cam", "oc"))
-            )
+            _load_missing_vertical_associations(drawing, entities)
+            drop_points, vertical_warnings = drawing_drop_points(entities)
+            drawing.warnings = [warning for warning in drawing.warnings or []
+                                if warning["code"] != "VERTICAL_UNDETERMINED"] + vertical_warnings
 
             for entity in entities:
-                norm, norm_code, source, sys_cat, confidence, reason = mapper.map_entity(
-                    db=db,
-                    entity=entity,
-                    project_id=project.id,
-                    pricing_date=project.pricing_date,
-                    province_code=project.province_code,
-                )
-                entity.system_category = sys_cat
-
-                drop_points = 0
-                if entity.entity_type != EntityType.BLOCK:
-                    if sys_cat.value == "POWER_SOCKET":
-                        drop_points = total_socket_blocks
-                    elif sys_cat.value == "LIGHTING":
-                        drop_points = total_lighting_blocks
-
+                item = items[entity.layer_name, entity.block_name]
                 qty_res = BoqCalculatorService.calculate_vertical_and_total(
                     entity_type=entity.entity_type.value,
-                    system_category=sys_cat,
+                    system_category=item.system_category,
                     quantity_count=entity.quantity_count,
                     horizontal_length_m=entity.length_m,
                     elevations=elevations,
-                    drop_points_count=drop_points,
+                    drop_points_count=drop_points[entity.layer_name] if entity.entity_type != EntityType.BLOCK else 0,
                     layer_name=entity.layer_name,
                     nearest_text=entity.nearest_text,
                 )
-
-                cost_res = BoqCalculatorService.calculate_norm_costs(
-                    db=db,
-                    norm=norm,
-                    total_qty=qty_res.total_qty,
-                    province_code=project.province_code,
-                    pricing_date=project.pricing_date,
-                )
-
-                desc = (
-                    norm.name
-                    if norm is not None
-                    else f"{entity.layer_name} | {entity.block_name or 'Dây/Ống'} | {entity.nearest_text or ''}".strip(" |")
-                )
-                norm_unit = norm.unit if norm is not None else None
-                unit = cad_quantity_unit(entity.entity_type, norm_unit)
-
-                item = BoqItem(
-                    drawing_id=drawing.id,
-                    extracted_entity_id=entity.id,
-                    system_category=sys_cat,
-                    layer_name=entity.layer_name,
-                    block_name=entity.block_name,
-                    description=desc,
-                    norm_id=norm.id if norm else None,
-                    norm_unit=norm_unit,
-                    norm_code=norm_code,
-                    mapping_source=source,
-                    ai_confidence=confidence,
-                    ai_reason=reason,
-                    unit=unit,
-                    horizontal_qty=qty_res.horizontal_qty,
-                    vertical_qty=qty_res.vertical_qty,
-                    total_qty=qty_res.total_qty,
-                    calculation_formula=qty_res.formula,
-                    material_cost_state=cost_res.material_cost,
-                    labor_cost_state=cost_res.labor_cost,
-                    machine_cost_state=cost_res.machine_cost,
-                    resource_breakdown=cost_res.resource_breakdown,
-                )
-                BoqCalculatorService.apply_quote_mode(item, project.quote_type)
-                db.add(item)
+                BoqCalculatorService.refresh_boq_quantities(db, item, project, qty_res)
 
             drawing.status = DrawingStatus.CALCULATED
+            drawing.error_message = None
             db.commit()
             return {"status": "CALCULATED", "drawing_id": drawing_id, "items": len(entities)}
         except Exception as exc:
             logger.exception("AI mapping & calculation failed for drawing %s", drawing_id)
             db.rollback()
-            drawing.status = DrawingStatus.FAILED
-            drawing.error_message = str(exc)
-            db.commit()
+            drawing = db.get(Drawing, drawing_uuid, with_for_update=True, populate_existing=True)
+            if drawing is not None and drawing.status in {DrawingStatus.PARSED, DrawingStatus.MAPPING, DrawingStatus.MAPPED}:
+                drawing.status = DrawingStatus.FAILED
+                drawing.error_message = str(exc)
+                db.commit()
             raise
+
+
+def _load_missing_vertical_associations(drawing: Drawing, entities: list[ExtractedEntity]) -> None:
+    tolerance = settings.CAD_VERTICAL_ASSOCIATION_TOLERANCE_M
+    missing = [entity for entity in entities if entity.entity_type == EntityType.BLOCK
+               and (entity.geometry_meta or {}).get("vertical_tolerance_m") != tolerance]
+    if not missing or not drawing.dxf_s3_key:
+        return
+    try:
+        parsed = parse_confirmed_drawing(drawing.dxf_s3_key, drawing.units_confirmed)
+    except Exception:
+        logger.exception("Could not recover vertical geometry for drawing %s", drawing.id)
+        return
+    if Decimal(str(parsed.unit_scale_to_m)) != drawing.unit_scale_to_m:
+        return
+    blocks = {(block.layer_name, block.block_name): block for block in parsed.block_aggregates}
+    for entity in missing:
+        block = blocks.get((entity.layer_name, entity.block_name))
+        if block is not None and block.quantity_count == entity.quantity_count:
+            entity.geometry_meta = {**(entity.geometry_meta or {}), "vertical_layer_counts": block.vertical_layer_counts,
+                                    "vertical_tolerance_m": tolerance}
 
 
 @celery_app.task(bind=True, name="app.workers.tasks.ingest_historical_quote_task", queue="ai_queue")

@@ -218,9 +218,12 @@ async def update_boq_item(
     }
     if payload.total_qty is not None:
         item.total_qty = payload.total_qty
+        item.user_modified_quantity = True
         item.calculation_formula = f"Chỉnh tay tổng khối lượng = {payload.total_qty}"
 
     has_price_edit = payload.material_unit_price is not None or payload.labor_unit_price is not None
+    if has_price_edit:
+        item.user_set_unit_price = True
     if project.quote_type == QuoteType.PRIVATE:
         if payload.material_unit_price is not None:
             item.market_material_price = payload.material_unit_price

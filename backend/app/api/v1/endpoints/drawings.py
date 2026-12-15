@@ -5,6 +5,7 @@ import logging
 import tempfile
 import uuid
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from typing import Optional
 from uuid import UUID
@@ -49,6 +50,24 @@ def validate_uploaded_cad(filename: str, content: bytes, workspace: Path) -> Pat
     path = open_uploaded_cad(filename, content, workspace)
     ezdxf.readfile(path)
     return path
+
+
+async def reject_duplicate_drawing(db: AsyncSession, project_id: UUID, digest: str) -> None:
+    duplicate = await db.scalar(select(Drawing).where(Drawing.project_id == project_id, Drawing.content_sha256 == digest))
+    if duplicate is not None:
+        raise HTTPException(409, f"Tệp này đã được tải lên dự án với tên {duplicate.filename}.")
+
+    legacy = await db.scalars(select(Drawing).where(Drawing.project_id == project_id, Drawing.content_sha256.is_(None))
+                              .order_by(Drawing.created_at, Drawing.id))
+    for drawing in legacy:
+        try:
+            raw = await run_in_threadpool(storage_service.get_bytes, drawing.raw_s3_key)
+        except Exception as exc:
+            logger.exception("Could not verify the source file for drawing %s", drawing.id)
+            raise HTTPException(503, "Không đọc được bản vẽ đã lưu để kiểm tra tệp trùng. Vui lòng thử lại.") from exc
+        existing_digest = sha256(raw).hexdigest()
+        if existing_digest == digest:
+            raise HTTPException(409, f"Tệp này đã được tải lên dự án với tên {drawing.filename}.")
 
 
 @router.post(
@@ -250,6 +269,7 @@ async def upload_drawing(
     file_format = CadFileFormat.DWG if ext == ".dwg" else CadFileFormat.DXF
     drawing_id = uuid.uuid4()
     raw_bytes = await file.read()
+    digest = sha256(raw_bytes).hexdigest()
     raw_s3_key = f"drawings/{drawing_id}/raw/{Path(file.filename).name}"
     dxf_s3_key = raw_s3_key
     with tempfile.TemporaryDirectory(prefix="cad_upload_") as tmpdir:
@@ -259,6 +279,10 @@ async def upload_drawing(
             logger.exception("CAD upload rejected for %s", file.filename)
             raise HTTPException(422, CAD_INPUT_ERROR_MESSAGE) from exc
 
+        project = await db.get(Project, project_id, with_for_update=True, populate_existing=True)
+        if project is None:
+            raise HTTPException(404, "Project not found.")
+        await reject_duplicate_drawing(db, project_id, digest)
         await run_in_threadpool(storage_service.upload_bytes, raw_s3_key, raw_bytes)
         if file_format == CadFileFormat.DWG:
             dxf_s3_key = f"drawings/{drawing_id}/converted/{dxf_path.name}"
@@ -271,6 +295,7 @@ async def upload_drawing(
         filename=Path(file.filename).name,
         file_format=file_format,
         raw_s3_key=raw_s3_key,
+        content_sha256=digest,
         dxf_s3_key=dxf_s3_key,
         status=DrawingStatus.PENDING,
         elevation_config={
@@ -358,16 +383,18 @@ async def update_drawing_elevations(
         "socket_height_m": str(payload.socket_height_m),
         "panel_height_m": str(payload.panel_height_m),
     }
-    await db.commit()
-
-    if payload.recalculate_immediately and drawing.status in {
+    recalculate = payload.recalculate_immediately and drawing.status in {
         DrawingStatus.PARSED,
         DrawingStatus.MAPPED,
         DrawingStatus.CALCULATED,
-    }:
+    }
+    if recalculate:
+        drawing.status = DrawingStatus.MAPPING
+    await db.commit()
+
+    if recalculate:
         task = map_and_calculate_boq_task.delay(str(drawing.id))
         drawing.celery_task_id = task.id
-        drawing.status = DrawingStatus.MAPPING
         await db.commit()
 
     await db.refresh(drawing)

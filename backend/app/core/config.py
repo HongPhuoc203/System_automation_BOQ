@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import List
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -51,6 +52,7 @@ class Settings(BaseSettings):
     ODA_CONVERTER_PATH: str = "/usr/bin/ODAFileConverter"
     CAD_MAX_TEXT_SEARCH_RADIUS_M: float = 1.5
     CAD_CURVE_FLATTENING_DISTANCE_M: float = 0.01
+    CAD_VERTICAL_ASSOCIATION_TOLERANCE_M: float = Field(default=0.15, gt=0, allow_inf_nan=False)
 
     # Estimation Defaults (VN - TT 38/2026/TT-BXD)
     DEFAULT_PROVINCE_CODE: str = "79"
