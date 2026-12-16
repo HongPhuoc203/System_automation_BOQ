@@ -547,3 +547,48 @@ Isolated PostgreSQL instance stopped.
 
 - `c090aac64047d4c0187742c0d18ae864801ea856` — `test: reproduce repeated CAD fixture counts across sheets`
 - `0b0d87966df39031fdfd13cfe0bf79542a555038` — `fix: calculate CAD takeoff by editable sheet region`
+
+## Phase 4C — Closed review gates and corrected sheet takeoff
+
+### Files changed
+
+- `backend/app/api/v1/endpoints/boq.py` checks included CAD rows before final drawing, project, and commercial exports, reuses the named audit override, and blocks approval while deduplicated sheets await confirmation.
+- `backend/app/api/v1/endpoints/drawings.py`, `backend/app/schemas/boq.py`, and `backend/app/services/cad_sheet_store.py` expose sheet provenance, confirmation, and Vietnamese BOQ review reasons.
+- `backend/app/services/cad_sheets.py`, `backend/app/services/cad_parser.py`, and `backend/app/services/cad_warnings.py` support rotated polygon frames, distinguish detail scales, flag whole-drawing fallback, and exclude circular outlines from measured route lengths.
+- `backend/app/workers/tasks.py` refreshes saved sheet metadata and clears a stale approval if a deduplicated machine-counted quantity changes. Confirmation alone preserves saved quantities.
+- `backend/app/db/models.py` and `backend/alembic/versions/20261216_0007_sheet_review.py` store frame corners, inferred floor provenance, and numeric sheet and detail scales.
+- `frontend/src/app/page.tsx`, `frontend/src/components/{ProjectBar,WorkListPanel,CadSheetsPanel,BoqTable}.tsx`, and `frontend/src/lib/{api,types}.ts` show the review reason and named prompt, expose sheet confirmation, and gate final exports during saves and recounts.
+- `backend/tests/{test_cad_guardrails,test_sheet_regions}.py` and `frontend/tests/export-race.mjs` cover the regressions. The clean drawing test now supplies a frame so it still detects false positives. Other unframed tests expect the new fallback warning.
+- `docs/E2E_PHASE4B_REPORT.md` records the local live addendum. `docs/CHANGELOG_ACCURACY.md` records the checkpoints and migration.
+
+### Tests and live verification
+
+The red tests reproduced final export returning HTTP 200 in both modes, approval returning HTTP 200 in S4c, absent no-sheet warnings, zero rotated frames, missing slash scales, and a circular outline increasing a 28 m run to 34.2740 m. The corrected S4c red test used a valid norm. Chrome sent one export while the sheet save was held open.
+
+```text
+7 failed, 46 deselected, 32 warnings in 9.63s
+1 failed, 52 deselected, 15 warnings in 7.17s
+{ disabledWhileSaving: false, requestsDuringSave: 1 }
+53 passed, 131 warnings in 22.23s
+tsc --noEmit exit: 0
+{ disabledWhileSaving: true, requestsDuringSave: 0 }
+PASS: browser export waits for the sheet save and recount.
+PASS: browser export waits for the block rule save.
+```
+
+Only `mande_e2e` ran revision `20261216_0007`. BN DIEN returned HTTP 409 `CAD_REVIEW_PENDING` for PRIVATE and STATE, listing 35 rows with 5 examples, and HTTP 200 with a named override. A linked work-list draft still returned HTTP 200 while its final export returned HTTP 409.
+
+S4a marked both BOQ rows for review even after confirming mm. S4c blocked approval until both sheets were confirmed, kept quantity 9 through confirmation, and cleared approval when an actual floor correction changed the computed quantity to 18. S4d detected both originally rotated frames. The mixed-angle fixture returned five frames, nine WCs and 28 m of pipe.
+
+The stored and freshly uploaded BG DXF both reported `1:300`, A3 and 1.0273% frame-size deviation on plans S05, S06, S07, S10, and S12. The route rows measured 1,838.8453 m copper and 586.6462 m condensate. The parser reported 10 copper circles and 4 condensate circles ignored.
+
+### Migration and assumptions
+
+Upgrade `20261216_0007` adds four columns to `cad_sheets`. The downgrade to `20261216_0006` drops those columns. Both SQL directions were generated offline. In an isolated transaction, the downgrade returned revision `20261216_0006` with zero `frame_corners` columns. Rolling back returned revision `20261216_0007` with the column restored. A schema downgrade cannot independently reverse a recount, sheet confirmation, or export audit event. Existing drawings acquire current measurements and warnings on recount.
+
+The existing 15% A-format tolerance and 20 mm fixture deduplication tolerance were retained. Standalone scale labels are associated with the nearest title within 12 text heights, with explicit title layers supplying a fallback. Rotated closed polylines are checked for rectangularity and use the authored corner order. Copies with unrelated corner order may require sheet review. The plan comparison represents one drawing, and the run used local fallback mapping without production AI credentials.
+
+### Local checkpoints
+
+- `e1793737c1dc2e703c12fb42ecd94d088522504e` — `test: reproduce Phase 4B live verification defects`
+- `9c3f5b65e33aaba665bf91b74f1231875d6e1e65` — `fix: guard CAD quote export and sheet takeoff`
