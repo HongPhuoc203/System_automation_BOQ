@@ -130,6 +130,7 @@ export interface BoqItemRead {
   drawing_id: string;
   sheet_id?: string | null;
   sheet_breakdown?: { sheet_id: string; label: string; count?: number; saved_count?: number; length_m?: number;
+    raw_length_m?: number; merged_length_m?: number; overlapped_length_m?: number; length_rule?: "raw" | "merged";
     dedup_decisions?: { source_handle: string; winner_handle: string; winner_sheet: string;
       device_class: string | null; rule: string; retained: boolean }[] }[] | null;
   system_category:

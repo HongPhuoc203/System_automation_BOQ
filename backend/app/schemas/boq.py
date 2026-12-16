@@ -153,6 +153,12 @@ class CadBlockRuleEdit(BaseModel):
         return self
 
 
+class CadRouteRuleEdit(BaseModel):
+    layer_name: str = Field(min_length=1, max_length=255)
+    use_merged: bool
+    confirmed_by: str = Field(min_length=1, max_length=128, pattern=r"\S")
+
+
 class BoqItemRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

@@ -17,11 +17,12 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
-from app.db.models import BoqItem, CadFileFormat, Drawing, DrawingStatus, EntityType, MappingMemory, NormCatalog, Project, QuoteType
+from app.db.models import BoqItem, CadFileFormat, CadQuantityAudit, Drawing, DrawingStatus, EntityType, MappingMemory, NormCatalog, Project, QuoteType
 from app.db.session import get_async_db
 from app.schemas.boq import (
     DrawingStatusRead,
     CadBlockRuleEdit,
+    CadRouteRuleEdit,
     DrawingUnitsUpdate,
     ElevationConfigUpdate,
     ProjectCreate,
@@ -360,7 +361,8 @@ async def confirm_drawing_units(
             stored_sheets, rules = [], {}
         parsed = await run_in_threadpool(parse_confirmed_drawing, dxf_key, payload.units_confirmed,
                                          sheets=[sheet_region(sheet) for sheet in stored_sheets], block_rules=rules,
-                                         refresh_sheet_metadata=refresh_metadata)
+                                         refresh_sheet_metadata=refresh_metadata,
+                                         merged_route_layers=set(project.cad_merged_route_layers or []))
     except CAD_INPUT_ERRORS as exc:
         logger.exception("Could not remeasure drawing %s", drawing_id)
         raise HTTPException(422, CAD_INPUT_ERROR_MESSAGE) from exc
@@ -450,6 +452,54 @@ async def update_sheets(drawing_id: UUID, edits: list[SheetEdit], db: AsyncSessi
     await db.commit()
     await db.refresh(drawing)
     return drawing
+
+
+@router.get("/projects/{project_id}/cad-route-rules", response_model=list[str])
+async def list_cad_route_rules(project_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "Không tìm thấy dự án.")
+    return project.cad_merged_route_layers
+
+
+@router.put("/projects/{project_id}/cad-route-rules", response_model=list[DrawingStatusRead])
+async def save_cad_route_rule(project_id: UUID, payload: CadRouteRuleEdit, db: AsyncSession = Depends(get_async_db)):
+    project = await db.get(Project, project_id, with_for_update=True)
+    if project is None:
+        raise HTTPException(404, "Không tìm thấy dự án.")
+    layer = payload.layer_name
+    if not layer.strip():
+        raise HTTPException(422, "Cần chọn lớp tuyến CAD.")
+    selected = set(project.cad_merged_route_layers or [])
+    previous = layer in selected
+    if previous == payload.use_merged:
+        return []
+    drawings = list(await db.scalars(select(Drawing).where(Drawing.project_id == project_id).order_by(Drawing.id).with_for_update()))
+    if any(drawing.status not in {DrawingStatus.CALCULATED, DrawingStatus.FAILED} for drawing in drawings):
+        raise HTTPException(409, "Chờ các bản vẽ xử lý xong trước khi đổi quy tắc chiều dài.")
+    if payload.use_merged:
+        selected.add(layer)
+    else:
+        selected.discard(layer)
+    project.cad_merged_route_layers = sorted(selected)
+    db.add(CadQuantityAudit(project_id=project_id, action="route_length_rule", confirmed_by=payload.confirmed_by.strip(),
+                            details={"layer": layer, "previous_use_merged": previous, "use_merged": payload.use_merged}))
+    for drawing in drawings:
+        drawing.status = DrawingStatus.PENDING
+        drawing.error_message = None
+        drawing.parse_summary = {**(drawing.parse_summary or {}), "sheet_recount_pending": True}
+    await db.commit()
+    for drawing in drawings:
+        try:
+            drawing.celery_task_id = process_cad_drawing_task.delay(str(drawing.id)).id
+        except Exception:
+            logger.exception("Could not enqueue route-rule recount for %s", drawing.id)
+            drawing.status = DrawingStatus.FAILED
+            drawing.error_message = "Không thể đưa bản vẽ vào hàng chờ. Vui lòng tính lại."
+    await db.commit()
+    for drawing in drawings:
+        await db.refresh(drawing)
+    return drawings
 
 
 @router.get("/projects/{project_id}/cad-block-rules", response_model=list[CadBlockRuleEdit])

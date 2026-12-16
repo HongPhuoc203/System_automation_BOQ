@@ -242,6 +242,10 @@ export function BoqTable({
                             <li key={sheet.sheet_id}>
                               {sheet.label} · {formatQty(sheet.length_m ?? sheet.count ?? 0)} {sheet.length_m != null ? "m" : item.unit}
                               {!!sheet.saved_count && ` · gộp ${sheet.saved_count} vị trí trùng`}
+                              {sheet.raw_length_m != null && (
+                                <div>Gốc {formatQty(sheet.raw_length_m)} m · Gộp {formatQty(sheet.merged_length_m ?? 0)} m ·
+                                  Trùng {formatQty(sheet.overlapped_length_m ?? 0)} m · Dùng {sheet.length_rule === "merged" ? "gộp" : "gốc"}</div>
+                              )}
                               {!!sheet.dedup_decisions?.length && (
                                 <details>
                                   <summary>Vị trí gộp trùng ({sheet.dedup_decisions.length})</summary>

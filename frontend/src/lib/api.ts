@@ -43,6 +43,17 @@ export function listCadBlockRules(projectId: string) {
   return requestJson<CadBlockRule[]>(`/projects/${projectId}/cad-block-rules`);
 }
 
+export function listCadRouteRules(projectId: string) {
+  return requestJson<string[]>(`/projects/${projectId}/cad-route-rules`);
+}
+
+export function saveCadRouteRule(projectId: string, layer: string, useMerged: boolean, engineer: string) {
+  return requestJson<DrawingStatusRead[]>(`/projects/${projectId}/cad-route-rules`, {
+    method: "PUT",
+    body: JSON.stringify({ layer_name: layer, use_merged: useMerged, confirmed_by: engineer }),
+  });
+}
+
 export function saveCadBlockRule(projectId: string, rule: CadBlockRule) {
   return requestJson<CadBlockRule>(`/projects/${projectId}/cad-block-rules`, {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rule),

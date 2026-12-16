@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { confirmCadSheets, listCadBlockRules, listCadSheets, saveCadBlockRule, saveCadSheets } from "@/lib/api";
+import { confirmCadSheets, listCadBlockRules, listCadRouteRules, listCadSheets, saveCadBlockRule, saveCadRouteRule, saveCadSheets } from "@/lib/api";
 import type { CadBlockRule, CadSheet, DrawingStatusRead, SheetType } from "@/lib/types";
 
 const types: Record<SheetType, string> = {
@@ -26,15 +26,21 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [message, setMessage] = useState("");
+  const [mergedLayers, setMergedLayers] = useState<string[]>([]);
+  const [routeLayer, setRouteLayer] = useState("");
+  const [engineer, setEngineer] = useState("");
+  const routeOptions = Array.from(new Set([...mergedLayers, ...(drawing.warnings ?? [])
+    .flatMap((warning) => warning.code === "OVERLAPPING_ROUTE_SEGMENTS" && warning.layer ? [warning.layer] : [])])).sort();
   const ready = loaded && !busy && (drawing.status === "CALCULATED" || drawing.status === "FAILED");
 
   useEffect(() => {
     let active = true;
     setLoaded(false);
-    Promise.all([listCadSheets(drawing.id), listCadBlockRules(drawing.project_id)]).then(([nextSheets, nextRules]) => {
+    Promise.all([listCadSheets(drawing.id), listCadBlockRules(drawing.project_id), listCadRouteRules(drawing.project_id)]).then(([nextSheets, nextRules, routes]) => {
       if (!active) return;
       setSheets(nextSheets);
       setRules(nextRules);
+      setMergedLayers(routes);
       setDirty(false);
       setLoaded(true);
     }).catch((error: unknown) => { if (active) setMessage(String(error)); });
@@ -84,6 +90,22 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
       await trackSave(async () => {
         setSheets(await confirmCadSheets(drawing.id, sheetId));
         onConfirmed();
+      });
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function changeRouteRule() {
+    setBusy(true);
+    setMessage("");
+    try {
+      await trackSave(async () => {
+        const updated = await saveCadRouteRule(drawing.project_id, routeLayer, !mergedLayers.includes(routeLayer), engineer.trim());
+        updated.forEach(onUpdated);
+        setMergedLayers(await listCadRouteRules(drawing.project_id));
       });
     } catch (error) {
       setMessage(String(error));
@@ -190,6 +212,23 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
               onClick={() => setRule(saved)}>{saved.block_name} ({saved.scope === "global" ? "chung" : "dự án"})</button>)}
           </div>}
         </details>
+        {!!routeOptions.length && (
+          <details className="border-t border-slate-200 pt-2">
+            <summary className="cursor-pointer text-xs font-medium">Tuyến trùng vết</summary>
+            <p className="mt-1 text-xs">Hai tuyến riêng có thể dùng chung vết. Chỉ chọn chiều dài gộp khi đã xác minh.</p>
+            <form className="mt-2 flex flex-wrap items-center gap-2" onSubmit={(event) => { event.preventDefault(); void changeRouteRule(); }}>
+              <select className={input} aria-label="Lớp tuyến" required value={routeLayer} onChange={(event) => setRouteLayer(event.target.value)}>
+                <option value="">Chọn lớp tuyến</option>
+                {routeOptions.map((layer) => <option key={layer} value={layer}>{layer} · {mergedLayers.includes(layer) ? "gộp" : "gốc"}</option>)}
+              </select>
+              <input className={input} aria-label="Kỹ sư xác nhận" placeholder="Kỹ sư xác nhận" required maxLength={128}
+                value={engineer} onChange={(event) => setEngineer(event.target.value)} />
+              <button className={button} disabled={!ready || dirty || !routeLayer || !engineer.trim()}>
+                {mergedLayers.includes(routeLayer) ? "Dùng chiều dài gốc" : "Dùng chiều dài gộp"} và tính lại
+              </button>
+            </form>
+          </details>
+        )}
         {message && <p role="status" className="text-xs text-slate-700">{message}</p>}
       </div>
     </details>

@@ -116,6 +116,7 @@ class Project(TimestampMixin, Base):
     __tablename__ = "projects"
 
     work_list: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(JSONB, nullable=True)
+    cad_merged_route_layers: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
@@ -548,6 +549,17 @@ class CadExportOverride(Base):
     export_kind: Mapped[str] = mapped_column(String(32), nullable=False)
     confirmed_by: Mapped[str] = mapped_column(String(128), nullable=False)
     warnings: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class CadQuantityAudit(Base):
+    __tablename__ = "cad_quantity_audits"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    confirmed_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

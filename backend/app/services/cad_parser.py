@@ -399,6 +399,7 @@ class CadParserService:
         block_rules: dict[str, dict[str, Any]] | None = None,
         drawing_id: UUID | None = None,
         refresh_sheet_metadata: bool = False,
+        merged_route_layers: set[str] | None = None,
     ) -> ParsedCadResult:
         """
         Parse a DXF file from disk, clean entities, count blocks, measure polylines
@@ -483,6 +484,8 @@ class CadParserService:
                                                        if candidate[0].casefold() not in high_counts})
         block_sheets = defaultdict(dict)
         route_sheets = defaultdict(dict)
+        route_parts = defaultdict(list)
+        route_warnings = []
         pipe_circles = defaultdict(int)
 
         # 2. Extract and count INSERT blocks + measure linear entities
@@ -631,6 +634,7 @@ class CadParserService:
                 for sheet, part in parts:
                     measured_routes.append((layer_name, part))
                     if sheet is not None:
+                        route_parts[layer_name, str(sheet.id)].append((entity.dxf.handle, part))
                         breakdown = route_sheets[layer_name].setdefault(str(sheet.id), {
                             "sheet_id": str(sheet.id), "label": sheet.label, "length_m": 0.0,
                         })
@@ -700,7 +704,33 @@ class CadParserService:
             )
 
         polyline_aggregates: list[PolylineAggregate] = []
+        from app.services.cad_route_overlap import overlap_length
+
         for layer_name, data in sorted(polyline_buckets.items()):
+            use_merged = layer_name in (merged_route_layers or ())
+            deduction_m = 0.0
+            for sheet_id, row in route_sheets[layer_name].items():
+                raw = row["length_m"]
+                overlap, handles = overlap_length(route_parts[layer_name, sheet_id], settings.CAD_ROUTE_OVERLAP_TOLERANCE_M)
+                overlap = min(overlap, raw)
+                row.update(raw_length_m=round(raw, 4), merged_length_m=round(raw - overlap, 4),
+                           overlapped_length_m=round(overlap, 4), length_rule="merged" if use_merged else "raw")
+                if use_merged:
+                    deduction_m += overlap
+                    row["length_m"] = raw - overlap
+                if row["overlapped_length_m"]:
+                    row["overlap_source_handles"] = handles
+                    route_warnings.append(CadWarning(
+                        code="OVERLAPPING_ROUTE_SEGMENTS", severity="warning", layer=layer_name,
+                        message=f"Tờ {row['label']}: {row['overlapped_length_m']} m tuyến trùng vết trên lớp {layer_name}.",
+                        suggestion="Kiểm tra bản vẽ. Hai tuyến riêng có thể dùng chung vết; chỉ chọn chiều dài gộp khi đã xác minh.",
+                        value={"sheet_id": sheet_id, "sheet": row["label"], "raw_length_m": row["raw_length_m"],
+                               "merged_length_m": row["merged_length_m"], "overlapped_length_m": row["overlapped_length_m"],
+                               "source_handles": handles}))
+            if use_merged and route_sheets[layer_name]:
+                route_warnings.append(CadWarning(code="MERGED_ROUTE_LENGTH_SELECTED", severity="warning", layer=layer_name,
+                                                 message=f"Đang dùng chiều dài gộp cho lớp {layer_name}.",
+                                                 suggestion="Rà soát chiều dài gốc và chiều dài gộp trước khi duyệt."))
             if data["same_layer_texts"]:
                 common_text = self._most_common_text(data["same_layer_texts"])
                 dists = data["same_layer_distances"]
@@ -723,7 +753,7 @@ class CadParserService:
                     layer_name=layer_name,
                     entity_type="POLYLINE",
                     segment_count=data["count"],
-                    total_length_m=Decimal(f"{data['length_m']:.4f}"),
+                    total_length_m=Decimal(f"{max(0.0, data['length_m'] - deduction_m):.4f}"),
                     nearest_text=common_text,
                     nearest_text_distance_m=avg_dist,
                     bbox_m=bbox,
@@ -780,6 +810,7 @@ class CadParserService:
         warnings = warning_detector.finish(empty=not block_aggregates and not polyline_aggregates)
         warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
         warnings.extend(dedup_warnings)
+        warnings.extend(route_warnings)
         if not sheets:
             warnings.append(CadWarning(code="NO_SHEETS_DETECTED", severity="warning",
                                        message="Không tìm thấy khung tờ. Đã tính toàn bản vẽ, chưa gộp thiết bị trùng giữa các tờ.",

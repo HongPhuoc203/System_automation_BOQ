@@ -81,11 +81,13 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                 parser = CadParserService()
                 stored_sheets = list(db.scalars(sheet_query(drawing.id)))
                 block_rules = effective_rules(db.scalars(rule_query(drawing.project_id)))
+                merged_layers = db.scalar(select(Project.cad_merged_route_layers).where(Project.id == drawing.project_id))
                 refresh_metadata = not (drawing.parse_summary or {}).get("sheet_metadata_checked")
                 parsed = parser.parse_dxf_file(dxf_local, confirmed_units=drawing.units_confirmed,
                                                sheets=[sheet_region(sheet) for sheet in stored_sheets] or None,
                                                block_rules=block_rules, drawing_id=drawing.id,
-                                               refresh_sheet_metadata=refresh_metadata)
+                                               refresh_sheet_metadata=refresh_metadata,
+                                               merged_route_layers=set(merged_layers or []))
                 if not stored_sheets:
                     for region in parsed.sheets:
                         db.add(Sheet(drawing_id=drawing.id, **asdict(region)))
