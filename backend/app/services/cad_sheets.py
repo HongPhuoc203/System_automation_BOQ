@@ -12,7 +12,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 import ezdxf
 from ezdxf import bbox
 from ezdxf.math import Matrix44, Vec3
-from shapely.geometry import Point, box
+from shapely.geometry import Point, Polygon, box
 from shapely.strtree import STRtree
 from rtree import index
 
@@ -39,6 +39,22 @@ GENERIC_TITLE_INSERT = re.compile(r"\b(?:TITLE[ _-]*BLOCK|SHEET[ _-]+FRAME|KHUNG
 
 
 INLINE_FONT = re.compile(r"\\[Ff]([^;|]+)[^;]*;")
+SCALE = re.compile(r"\b1\s*[:/]\s*([1-9]\d{0,7})\b")
+SCALE_LABEL = re.compile(r"^(?:TL|T[YI] LE|SCALE)\b")
+ISO_A_FORMATS = {"A0": (841, 1189), "A1": (594, 841), "A2": (420, 594),
+                 "A3": (297, 420), "A4": (210, 297), "A5": (148, 210)}
+
+
+def scale_denominator(text):
+    match = SCALE.search(text or "")
+    return int(match[1]) if match else None
+
+
+def caption_scale(caption, kind):
+    text = fold(caption)
+    if kind == "plan":
+        text = re.split(r"\b(?:CHI TIET|MAT CAT|MAT DUNG)\b", text, maxsplit=1)[0]
+    return scale_denominator(text)
 
 
 def fold(text):
@@ -61,15 +77,6 @@ def size(bounds):
     return bounds[2] - bounds[0], bounds[3] - bounds[1]
 
 
-def area(bounds):
-    w, h = size(bounds)
-    return w * h
-
-
-def intersection_area(a, b):
-    return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
-
-
 def sheet_ratio(bounds):
     short, long = sorted(size(bounds))
     return short > 0 and 1.30 <= long / short <= 1.55
@@ -89,6 +96,10 @@ class Region:
     source: str
     priority: int
     captions: list = field(default_factory=list)
+    corners: list = field(default_factory=list)
+
+    def polygon(self):
+        return Polygon(self.corners) if self.corners else box(*self.bounds)
 
 
 def text_labels(entity, matrix, fonts, inherited="0", stack=()):
@@ -159,15 +170,26 @@ def rectangle(entity):
     if len(points) != 4 or not closed:
         return None
     xs, ys = [p.x for p in points], [p.y for p in points]
+    polygon = Polygon(zip(xs, ys))
+    if not polygon.is_valid or not polygon.area:
+        return None
     bounds = min(xs), min(ys), max(xs), max(ys)
     w, h = size(bounds)
     eps = min(w, h) * 0.006
-    if eps and all(
+    axis_aligned = eps and all(
         min(abs(a - b), abs(c - d)) <= eps
         for a, b, c, d in zip(xs, xs[1:] + xs[:1], ys, ys[1:] + ys[:1])
-    ):
-        return bounds
-    return None
+    )
+    enclosing = box(*bounds) if axis_aligned else polygon.minimum_rotated_rectangle
+    if enclosing.geom_type != "Polygon" or enclosing.area - polygon.area > 0.012 * enclosing.area:
+        return None
+    vertices = list(enclosing.exterior.coords)[:-1]
+    # DXF preserves corner order when a frame is copied and rotated. Retain
+    # that origin and winding so relative positions can match at any angle.
+    corners = [min(vertices, key=lambda vertex: math.dist(vertex, point)) for point in zip(xs, ys)]
+    if len(set(corners)) != 4 or not sheet_ratio((0, 0, math.dist(corners[0], corners[1]), math.dist(corners[0], corners[3]))):
+        return None
+    return enclosing.bounds, corners
 
 
 def line_frames(rows, minimum):
@@ -209,6 +231,19 @@ class SheetRegion:
     included: bool = False
     confirmed: bool = False
     frame_handles: list[str] = field(default_factory=list)
+    floor_inferred: bool = False
+    scale_denominator: int | None = None
+    detail_scale_denominators: list[int] = field(default_factory=list)
+    frame_corners: list = field(default_factory=list)
+
+    def polygon(self):
+        return Polygon(self.frame_corners) if self.frame_corners else box(*self.bounds)
+
+    def dimensions(self):
+        if not self.frame_corners:
+            return size(self.bounds)
+        origin, right, _, top = self.frame_corners
+        return math.dist(origin, right), math.dist(origin, top)
 
 
 def is_title_insert(name):
@@ -251,8 +286,8 @@ def detect_sheets(doc, declared_scale, fonts, drawing_id=None):
         if kind in POLYLINES:
             shape = rectangle(entity)
             declared = FRAME_LAYER.search(fold(layer))
-            if shape and sheet_ratio(shape):
-                frames.append(Region(shape, handle, 2 if declared else 1))
+            if shape:
+                frames.append(Region(shape[0], handle, 2 if declared else 1, corners=shape[1]))
         elif titled:
             shape = extent2d(bbox.extents([entity], fast=True), 1.0)
             if shape and sheet_ratio(shape):
@@ -266,19 +301,23 @@ def detect_sheets(doc, declared_scale, fonts, drawing_id=None):
         frame.bounds = tuple(value / declared_scale for value in frame.bounds)
         frames.append(frame)
     caption_points = STRtree([Point(*label.point) for label in labels if _classify(fold(label.text)) != "unknown"])
-    frames = [frame for frame in frames if frame.priority > 1 or len(caption_points.query(box(*frame.bounds), predicate="intersects"))]
-    frames.sort(key=lambda frame: (-frame.priority, -area(frame.bounds), frame.source))
+    frames = [(frame, frame.polygon()) for frame in frames]
+    frames = [(frame, polygon) for frame, polygon in frames
+              if frame.priority > 1 or len(caption_points.query(polygon, predicate="intersects"))]
+    frames.sort(key=lambda entry: (-entry[0].priority, -entry[1].area, entry[0].source))
     unique = []
-    for frame in frames:
-        if not any(intersection_area(frame.bounds, prior.bounds) >= 0.92 * area(frame.bounds) for prior in unique):
+    polygons = []
+    for frame, polygon in frames:
+        if not any(polygon.intersection(prior).area >= 0.92 * polygon.area for prior in polygons):
             unique.append(frame)
+            polygons.append(polygon)
     if not unique:
         return []
 
-    regions = STRtree([box(*frame.bounds) for frame in unique])
+    regions = STRtree(polygons)
     for label in labels:
         normalized = fold(label.text)
-        if not (TITLE.search(normalized) or _floor(normalized) or re.search(r"\b1\s*:\s*\d+\b", normalized)):
+        if not (TITLE.search(normalized) or _floor(normalized) or SCALE.search(normalized)):
             continue
         candidates = regions.query(Point(*label.point), predicate="intersects")
         if len(candidates):
@@ -286,9 +325,10 @@ def detect_sheets(doc, declared_scale, fonts, drawing_id=None):
     sheets = []
     for frame in sorted(unique, key=lambda item: (-item.bounds[3], item.bounds[0], item.source)):
         titles = [label for label in frame.captions if _classify(fold(label.text)) != "unknown"]
-        caption = min(titles, key=lambda label: (
+        primary_title = min(titles, key=lambda label: (
             not bool(re.search(r"BANVE|TITLE|TEN[_ ]BAN", fold(label.layer))), label.point[1], -label.height,
-        )).text[:4000] if titles else ""
+        )) if titles else None
+        caption = primary_title.text[:4000] if primary_title else ""
         kind = _classify(fold(caption))
         if frame.priority == 1 and not caption:
             continue
@@ -301,17 +341,36 @@ def detect_sheets(doc, declared_scale, fonts, drawing_id=None):
             ("hvac", r"DIEU HOA|THONG GIO|ONG DONG"),
         ) if re.search(pattern, normalized)), None)
         workshop = re.search(r"\b(?:NHA XUONG|XUONG|WORKSHOP)\s+0*(\d+)", normalized)
-        scale = re.search(r"\b1\s*:\s*([1-9]\d*)\b", normalized)
-        if scale is None:
-            scales = {match[1] for hint in hints if re.match(r"^(?:TL|TY LE|SCALE)\b", hint)
-                      if (match := re.search(r"\b1\s*:\s*([1-9]\d*)\b", hint))}
-            scale_text = f"1:{next(iter(scales))}" if len(scales) == 1 else None
-        else:
-            scale_text = f"1:{scale[1]}"
+        ratio = caption_scale(caption, kind)
+        detail_scales = {value for hint in hints if _classify(hint) == "detail" and hint != normalized
+                         if (value := scale_denominator(hint))}
+        if kind == "plan":
+            detail_scales.update(value for tail in re.split(r"\b(?:CHI TIET|MAT CAT|MAT DUNG)\b", normalized)[1:]
+                                 if (value := scale_denominator(tail)))
+        standalone_scales = set()
+        for label in frame.captions:
+            label_text = fold(label.text)
+            if not (SCALE.fullmatch(label_text) or SCALE_LABEL.match(label_text)):
+                continue
+            value = scale_denominator(label.text)
+            if value is None:
+                continue
+            related = min(titles, key=lambda title: math.dist(title.point, label.point), default=None)
+            if related and math.dist(related.point, label.point) <= 12 * max(related.height, label.height):
+                if related is primary_title:
+                    standalone_scales.add(value)
+                elif _classify(fold(related.text)) == "detail":
+                    detail_scales.add(value)
+            elif re.search(r"BANVE|TITLE|TEN[_ ]BAN|KHUNG", fold(label.layer)):
+                standalone_scales.add(value)
+        if ratio is None and len(standalone_scales) == 1:
+            ratio = next(iter(standalone_scales))
         sheets.append(SheetRegion(uuid5(drawing_id or NAMESPACE_URL, f"cad-frame:{frame.source}"),
                                   f"S{len(sheets) + 1:02}", caption, frame.bounds, kind, discipline, floor,
-                                  workshop[1] if workshop else None, scale_text, included=kind == "plan",
-                                  frame_handles=frame.source.split("/")))
+                                  workshop[1] if workshop else None, f"1:{ratio}" if ratio else None,
+                                  included=kind == "plan", frame_handles=frame.source.split("/"),
+                                  scale_denominator=ratio, detail_scale_denominators=sorted(detail_scales),
+                                  frame_corners=frame.corners))
     return sheets
 
 
@@ -321,9 +380,10 @@ class SheetTakeoff:
         self.by_id = {sheet.id: sheet for sheet in sheets}
         self.scale = scale
         self.tolerance = tolerance_m
-        self.ordered = sorted(sheets, key=lambda sheet: (area(sheet.bounds), sheet.label, str(sheet.id)))
+        self.ordered = sorted(sheets, key=lambda sheet: (math.prod(sheet.dimensions()), sheet.label, str(sheet.id)))
         self.included = [sheet for sheet in self.ordered if sheet.included]
-        self.frames = [box(*(value * scale for value in sheet.bounds)) for sheet in self.ordered]
+        self.frames = [Polygon([(x*scale, y*scale) for x, y in sheet.polygon().exterior.coords])
+                       for sheet in self.ordered]
         self.tree = STRtree(self.frames)
         self.positions = defaultdict(index.Index)
         self.matches = defaultdict(list)
@@ -347,24 +407,33 @@ class SheetTakeoff:
                 remaining = remaining.difference(part)
 
     def relative(self, sheet, point):
+        if sheet.frame_corners:
+            origin, right, _, top = sheet.frame_corners
+            x, y = point.x - origin[0]*self.scale, point.y - origin[1]*self.scale
+            return tuple((x*(end[0]-origin[0]) + y*(end[1]-origin[1])) / math.dist(origin, end)
+                         for end in (right, top))
         return point.x - sheet.bounds[0] * self.scale, point.y - sheet.bounds[1] * self.scale
 
-    def infer_floors(self, candidates):
+    def infer_floors(self, candidates, legacy=False):
         fingerprints = defaultdict(set)
         for name, sheet, point in candidates:
             if sheet is not None:
                 x, y = self.relative(sheet, point)
                 fingerprints[sheet.id].add((name, round(x / self.tolerance), round(y / self.tolerance)))
-        anchors = [sheet for sheet in self.included if sheet.floor_guess]
+        anchors = [sheet for sheet in self.included if sheet.floor_guess
+                   and (not legacy or sheet.confirmed or _floor(fold(sheet.caption)))]
         for sheet in self.included:
-            if sheet.floor_guess or sheet.confirmed:
+            if sheet.confirmed or (sheet.floor_guess and (not legacy or sheet in anchors)):
                 continue
             pattern = fingerprints[sheet.id]
             floors = {other.floor_guess for other in anchors
                       if sheet.workshop_guess == other.workshop_guess
                       and len(pattern & fingerprints[other.id]) >= max(3, len(pattern) * 0.5)}
             if len(floors) == 1:
-                sheet.floor_guess = next(iter(floors))
+                inferred = next(iter(floors))
+                if not legacy or sheet.floor_guess == inferred:
+                    sheet.floor_guess = inferred
+                    sheet.floor_inferred = True
 
     def is_repeat(self, name, sheet, point):
         if sheet is None or not sheet.floor_guess:
@@ -391,23 +460,31 @@ class SheetTakeoff:
         warnings = [CadWarning(code="REPEATED_ACROSS_SHEETS", severity="warning", block=name,
                                message=f"Đã loại {sum(saved.values())} vị trí lặp của {name} giữa các tờ cùng tầng.",
                                suggestion="Kiểm tra tầng và tắt gộp trùng của block khi các thiết bị là riêng biệt.",
-                               value={"sheets": [self.by_id[key].label for key in saved], "saved_count": sum(saved.values())})
+                               value={"sheets": [self.by_id[key].label for key in saved], "sheet_ids": [str(key) for key in saved],
+                                      "saved_count": sum(saved.values())})
                     for name, saved in sorted(self.repetitions.items())]
         plans = [sheet for sheet in self.included if sheet.type_guess == "plan"]
         if len(plans) > 1:
             warnings.append(CadWarning(code="MULTIPLE_PLAN_VIEWS", severity="warning", message=f"Đang cộng khối lượng từ {len(plans)} tờ mặt bằng.",
                                        suggestion="Kiểm tra phạm vi từng tờ và các tầng trước khi chốt BOQ.",
                                        value={"sheets": [sheet.label for sheet in plans]}))
-        for sheet in self.included:
-            ratio = re.fullmatch(r"\s*1\s*:\s*([1-9]\d*)\s*", sheet.scale_text or "")
-            if confirmed or ratio is None:
-                continue
-            factor = INSUNITS_TO_METERS.get(insunits, 0.001) * 1000 / int(ratio[1])
-            paper = sorted(side * factor for side in size(sheet.bounds))
-            a_formats = [(841, 1189), (594, 841), (420, 594), (297, 420), (210, 297), (148, 210)]
-            if not any(all(abs(value / nominal - 1) <= 0.15 for value, nominal in zip(paper, dimensions)) for dimensions in a_formats):
-                warnings.append(CadWarning(code="UNITS_SUSPECT", severity="error",
-                                           message=f"Khung {sheet.label} và tỷ lệ {sheet.scale_text} không khớp khổ A theo đơn vị khai báo.",
-                                           suggestion="Xác nhận đơn vị hoặc sửa tỷ lệ của tờ.",
-                                           value={"sheet": sheet.label, "paper_mm": [round(value, 2) for value in paper]}))
+        if not confirmed:
+            for check in self.scale_checks(insunits):
+                if check["error_pct"] > 15:
+                    warnings.append(CadWarning(code="UNITS_SUSPECT", severity="error",
+                                               message=f"Khung {check['sheet']} và tỷ lệ {check['scale_text']} không khớp khổ A theo đơn vị khai báo.",
+                                               suggestion="Xác nhận đơn vị hoặc sửa tỷ lệ của tờ.", value=check))
         return warnings
+
+    def scale_checks(self, insunits):
+        for sheet in self.included:
+            ratio = sheet.scale_denominator or scale_denominator(sheet.scale_text)
+            if ratio is None:
+                continue
+            factor = INSUNITS_TO_METERS.get(insunits, 0.001) * 1000 / ratio
+            paper = sorted(side * factor for side in sheet.dimensions())
+            deviations = {name: max(abs(value / nominal - 1) for value, nominal in zip(paper, dims))
+                          for name, dims in ISO_A_FORMATS.items()}
+            closest = min(deviations, key=deviations.get)
+            yield {"sheet": sheet.label, "scale_text": f"1:{ratio}", "paper_format": closest,
+                   "paper_mm": [round(value, 2) for value in paper], "error_pct": deviations[closest]*100}

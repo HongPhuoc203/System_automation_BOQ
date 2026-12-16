@@ -1,4 +1,5 @@
 from decimal import Decimal
+from math import pi
 from pathlib import Path
 
 import pytest
@@ -30,8 +31,9 @@ def test_rotated_frames_clip_routes_and_deduplicate_at_local_positions(tmp_path)
         else:
             x = entity.dxf.insert.x
         origin = x // 18_000 * 18_000
-        entity.transform(Matrix44.translate(-origin, 0, 0) @ Matrix44.z_rotate(0.32)
-                         @ Matrix44.translate(origin, 0, 0))
+        rotation = (0.32, 1.21, pi / 2, 0.0, 0.32)[int(origin // 18_000)]
+        entity.transform(Matrix44.translate(-origin, 0, 0) @ Matrix44.z_rotate(rotation)
+                         @ Matrix44.translate(origin * 2, 0, 0))
     doc.saveas(path)
     parsed = CadParserService().parse_dxf_file(path, block_rules={"SCOOTER": {"action": "ignore"}})
     assert len(parsed.sheets) == 5
@@ -53,11 +55,15 @@ def test_printed_scale_formats_ignore_secondary_detail_scales(tmp_path):
                         dxfattribs={"insert": (x+1000, 1000), "char_height": 100})
         model.add_mtext("CHI TIẾT ĐƯỜNG ỐNG TL 1:25",
                         dxfattribs={"insert": (x+2000, 20_000), "char_height": 100})
+    x = 900_000
+    model.add_lwpolyline([(x, 0), (x+126_000, 0), (x+126_000, 89_100), (x, 89_100)], close=True)
+    for text, y in (("MẶT BẰNG TẦNG 2", 1000), ("1/300", 1350), ("CHI TIẾT", 20_000), ("TL 1/25", 20_350)):
+        model.add_mtext(text, dxfattribs={"insert": (x+1000, y), "char_height": 100})
     doc.saveas(path)
     parsed = CadParserService().parse_dxf_file(path)
-    assert [sheet.scale_text for sheet in parsed.sheets] == ["1:300"] * 6
-    assert [sheet.scale_denominator for sheet in parsed.sheets] == [300] * 6
-    assert [sheet.detail_scale_denominators for sheet in parsed.sheets] == [[25]] * 6
+    assert [sheet.scale_text for sheet in parsed.sheets] == ["1:300"] * 7
+    assert [sheet.scale_denominator for sheet in parsed.sheets] == [300] * 7
+    assert [sheet.detail_scale_denominators for sheet in parsed.sheets] == [[25]] * 7
     assert all(check["paper_format"] == "A3" and check["error_pct"] <= 1.05
                for check in parsed.stats["sheet_scales"])
 

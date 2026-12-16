@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { listCadBlockRules, listCadSheets, saveCadBlockRule, saveCadSheets } from "@/lib/api";
+import { confirmCadSheets, listCadBlockRules, listCadSheets, saveCadBlockRule, saveCadSheets } from "@/lib/api";
 import type { CadBlockRule, CadSheet, DrawingStatusRead, SheetType } from "@/lib/types";
 
 const types: Record<SheetType, string> = {
@@ -12,10 +12,12 @@ const input = "min-w-0 rounded border border-slate-300 bg-white px-2 py-1 text-x
 const button = "rounded bg-slate-800 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50";
 const emptyRule: CadBlockRule = { block_name: "", scope: "project", action: null, item_name: null, deduplicate: true };
 
-export function CadSheetsPanel({ drawing, onFocus, onUpdated }: {
+export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, trackSave }: {
   drawing: DrawingStatusRead;
   onFocus: (sheet: CadSheet | null) => void;
   onUpdated: (drawing: DrawingStatusRead) => void;
+  onConfirmed: () => void;
+  trackSave: (operation: () => Promise<void>) => Promise<void>;
 }) {
   const [sheets, setSheets] = useState<CadSheet[]>([]);
   const [dirty, setDirty] = useState(false);
@@ -48,8 +50,10 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated }: {
     setBusy(true);
     setMessage("");
     try {
-      onUpdated(await saveCadSheets(drawing.id, dirty ? sheets : []));
-      setDirty(false);
+      await trackSave(async () => {
+        onUpdated(await saveCadSheets(drawing.id, dirty ? sheets : []));
+        setDirty(false);
+      });
     } catch (error) {
       setMessage(String(error));
     } finally {
@@ -61,9 +65,26 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated }: {
     setBusy(true);
     setMessage("");
     try {
-      await saveCadBlockRule(drawing.project_id, rule);
-      setRules(await listCadBlockRules(drawing.project_id));
+      await trackSave(async () => {
+        await saveCadBlockRule(drawing.project_id, rule);
+        setRules(await listCadBlockRules(drawing.project_id));
+      });
       setMessage("Đã lưu quy tắc. Chọn Tính lại để cập nhật BOQ của bản vẽ này.");
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmSheets(sheetId?: string) {
+    setBusy(true);
+    setMessage("");
+    try {
+      await trackSave(async () => {
+        setSheets(await confirmCadSheets(drawing.id, sheetId));
+        onConfirmed();
+      });
     } catch (error) {
       setMessage(String(error));
     } finally {
@@ -82,6 +103,10 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated }: {
                 disabled={!ready} onChange={(event) => changeSheet(sheet.id, { included: event.target.checked })} />
               <button type="button" className="font-semibold text-blue-700" onClick={() => onFocus(sheet)}>{sheet.label}</button>
               <span>{sheet.caption}</span>
+              {sheet.confirmed
+                ? <span className="text-green-700">Đã xác nhận</span>
+                : <button type="button" disabled={!ready || dirty || drawing.status !== "CALCULATED"}
+                    className="text-blue-700 disabled:opacity-50" onClick={() => void confirmSheets(sheet.id)}>Xác nhận tờ</button>}
             </div>
             <div className="grid grid-cols-3 gap-1.5">
               <select className={input} aria-label="Loại tờ" disabled={!ready} value={sheet.type_guess}
@@ -90,8 +115,11 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated }: {
               </select>
               <input className={input} aria-label="Bộ môn" placeholder="Bộ môn" disabled={!ready} value={sheet.discipline_guess ?? ""}
                 onChange={(event) => changeSheet(sheet.id, { discipline_guess: event.target.value || null })} />
-              <input className={input} aria-label="Tầng" placeholder="Tầng" disabled={!ready} value={sheet.floor_guess ?? ""}
-                onChange={(event) => changeSheet(sheet.id, { floor_guess: event.target.value || null })} />
+              <label className="grid gap-1">
+                <input className={input} aria-label="Tầng" placeholder="Tầng" disabled={!ready} value={sheet.floor_guess ?? ""}
+                  onChange={(event) => changeSheet(sheet.id, { floor_guess: event.target.value || null, floor_inferred: false })} />
+                {sheet.floor_inferred && <span className="text-amber-800">Tầng đoán từ thiết bị lặp</span>}
+              </label>
             </div>
             <details>
               <summary className="cursor-pointer text-slate-600">Thông tin khung</summary>
@@ -114,8 +142,9 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated }: {
                     }} />
                   </label>
                 ))}
-                <label className="flex gap-1"><input type="checkbox" checked={sheet.confirmed} disabled={!ready}
-                  onChange={(event) => changeSheet(sheet.id, { confirmed: event.target.checked })} />Đã xác nhận</label>
+                {sheet.detail_scale_denominators.length > 0 && (
+                  <span>Tỷ lệ chi tiết: {sheet.detail_scale_denominators.map((value) => "1:" + value).join(", ")}</span>
+                )}
               </div>
             </details>
           </div>
@@ -124,6 +153,10 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated }: {
           <button type="button" disabled={!ready} className={button} onClick={saveSheets}>
             {dirty ? "Lưu tờ và tính lại" : sheets.length ? "Tính lại" : "Phát hiện tờ và tính lại"}
           </button>
+          {sheets.some((sheet) => sheet.included && !sheet.confirmed) && (
+            <button type="button" disabled={!ready || dirty || drawing.status !== "CALCULATED"} className={button}
+              onClick={() => void confirmSheets()}>Xác nhận tất cả tờ đang bóc tách</button>
+          )}
           <button type="button" className="text-xs text-blue-700" onClick={() => onFocus(null)}>Xem toàn bản vẽ</button>
         </div>
         <details className="border-t border-slate-200 pt-2">

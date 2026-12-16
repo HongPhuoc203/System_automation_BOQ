@@ -54,7 +54,7 @@ DEFAULT_CAD_WARNING_CONFIG = CadWarningConfig()
 
 
 def warning_applies(warning: CadWarning, layer: str, block: str | None) -> bool:
-    return ("layer" not in warning or warning["layer"] == layer) and (
+    return warning["severity"] != "info" and ("layer" not in warning or warning["layer"] == layer) and (
         "block" not in warning or warning["block"] == block
     )
 

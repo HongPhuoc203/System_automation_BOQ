@@ -109,12 +109,15 @@ export default function HomePage() {
   const [confirmingUnits, setConfirmingUnits] = useState(false);
   const [loadingBoq, setLoadingBoq] = useState(false);
   const [exportingType, setExportingType] = useState<QuoteType | null>(null);
+  const [savingSheets, setSavingSheets] = useState(false);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
 
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const kbPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const kbSearchId = useRef(0);
   const drawingRequestId = useRef(0);
+  const sheetSaves = useRef(new Set<Promise<void>>());
+  const startingRecounts = useRef(new Map<string, string>());
   const activeDrawingRef = useRef(activeDrawingId);
   activeDrawingRef.current = activeDrawingId;
 
@@ -191,6 +194,9 @@ export default function HomePage() {
       try {
         const list = await listProjectDrawings(selectedProjectId);
         if (cancelled) return;
+        for (const drawing of list) {
+          if (!drawing.parse_summary?.sheet_recount_pending) startingRecounts.current.delete(drawing.id);
+        }
         setDrawings(list);
         if (list.length > 0) {
           setActiveDrawingId(list[0].id);
@@ -222,6 +228,26 @@ export default function HomePage() {
 
   const activeDrawingStatus = activeDrawing?.status;
   const canvasRequested = showCanvas;
+  const recountPending = drawings.some((drawing) => drawing.parse_summary?.sheet_recount_pending);
+  const finalExportDisabled = savingSheets || recountPending;
+  const backgroundRecounts = drawings.filter((d) => d.id !== activeDrawingId
+    && d.parse_summary?.sheet_recount_pending && d.status !== "FAILED").map((d) => d.id).join(",");
+
+  useEffect(() => {
+    if (!backgroundRecounts) return;
+    let active = true;
+    const handle = setInterval(async () => {
+      const updates = await Promise.allSettled(backgroundRecounts.split(",").map(getDrawingStatus));
+      if (!active) return;
+      for (const result of updates) {
+        if (result.status !== "fulfilled") continue;
+        const updated = result.value;
+        if (!updated.parse_summary?.sheet_recount_pending) startingRecounts.current.delete(updated.id);
+        setDrawings((current) => current.map((d) => d.id === updated.id ? updated : d));
+      }
+    }, 2500);
+    return () => { active = false; clearInterval(handle); };
+  }, [backgroundRecounts]);
 
   useEffect(() => {
     const dialog = kbDialogRef.current;
@@ -250,6 +276,7 @@ export default function HomePage() {
     pollTimerRef.current = setInterval(async () => {
       try {
         const updated = await getDrawingStatus(activeDrawingId);
+        if (!updated.parse_summary?.sheet_recount_pending) startingRecounts.current.delete(updated.id);
         setDrawings((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
 
         if (updated.status === "CALCULATED") {
@@ -546,8 +573,28 @@ export default function HomePage() {
     }
   };
 
+  const trackSheetSave = (operation: () => Promise<void>) => {
+    const save = Promise.resolve().then(operation);
+    sheetSaves.current.add(save);
+    setSavingSheets(true);
+    const complete = () => {
+      sheetSaves.current.delete(save);
+      setSavingSheets(sheetSaves.current.size > 0);
+    };
+    void save.then(complete, complete);
+    return save;
+  };
+
+  const canStartFinalExport = async () => {
+    if (sheetSaves.current.size) {
+      await Promise.allSettled(Array.from(sheetSaves.current));
+      return false;
+    }
+    return !recountPending && !Array.from(startingRecounts.current.values()).includes(selectedProjectId);
+  };
+
   const handleExportExcel = async (outputType: QuoteType) => {
-    if (!selectedProject) return;
+    if (!selectedProject || !await canStartFinalExport()) return;
     setExportingType(outputType);
     try {
       await exportProjectExcel(
@@ -584,12 +631,17 @@ export default function HomePage() {
         confirming={confirmingUnits} onConfirm={handleConfirmUnits}
         onFocus={(warning) => { setSheetFocus(null); setWarningFocus({ drawingId: activeDrawing.id, warning }); setShowCanvas(true); }} />
       <CadSheetsPanel key={activeDrawing.id} drawing={activeDrawing}
+        trackSave={trackSheetSave}
+        onConfirmed={() => void refreshDrawingData(activeDrawing.id)}
         onFocus={(sheet) => {
           setSheetFocus(sheet ? { drawingId: activeDrawing.id, bounds: sheet.bounds } : null);
           setWarningFocus(null);
           setShowCanvas(true);
         }}
-        onUpdated={(updated) => setDrawings((previous) => previous.map((drawing) => drawing.id === updated.id ? updated : drawing))} />
+        onUpdated={(updated) => {
+          if (updated.parse_summary?.sheet_recount_pending) startingRecounts.current.set(updated.id, updated.project_id);
+          setDrawings((previous) => previous.map((drawing) => drawing.id === updated.id ? updated : drawing));
+        }} />
     </>
   );
   const drawingScale = Number(activeDrawing?.unit_scale_to_m ?? 1);
@@ -750,7 +802,7 @@ export default function HomePage() {
         onToggleKbDrawer={() => setKbOpen((v) => !v)}
         kbOpen={kbOpen}
         seedingNorms={seedingNorms}
-        exportDisabled={!canProceedToQuote}
+        exportDisabled={!canProceedToQuote || finalExportDisabled}
         exportingType={exportingType}
       />
 
@@ -876,6 +928,8 @@ export default function HomePage() {
                 section={step === "intake" ? "intake" : step === "quote" ? "review" : "export"}
                 onSummaryChange={setWorkListSummary}
                 onGoToExport={() => setStep("export")}
+                finalExportDisabled={finalExportDisabled}
+                canStartFinalExport={canStartFinalExport}
               />
             </div>
           </div>
@@ -1126,7 +1180,7 @@ export default function HomePage() {
                     </p>
                     <button
                       type="button"
-                      disabled={exportingType !== null || !canProceedToQuote}
+                      disabled={exportingType !== null || !canProceedToQuote || finalExportDisabled}
                       onClick={() => void handleExportExcel("PRIVATE")}
                       className="mt-3 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-40"
                     >
@@ -1145,7 +1199,7 @@ export default function HomePage() {
                     </p>
                     <button
                       type="button"
-                      disabled={exportingType !== null || !canProceedToQuote}
+                      disabled={exportingType !== null || !canProceedToQuote || finalExportDisabled}
                       onClick={() => void handleExportExcel("STATE")}
                       className="mt-3 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-40"
                     >

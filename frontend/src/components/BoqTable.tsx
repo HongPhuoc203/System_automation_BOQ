@@ -361,6 +361,11 @@ export function BoqTable({
                             Cần kiểm tra
                           </span>
                         )}
+                        {!!item.cad_review_reasons?.length && (
+                          <span className="max-w-48 whitespace-normal text-[11px] text-amber-800">
+                            {item.cad_review_reasons[0]}
+                          </span>
+                        )}
                         <div className="flex gap-1">
                           {draft.dirty && (
                             <button

@@ -109,6 +109,9 @@ export interface CadSheet {
   floor_guess: string | null;
   workshop_guess: string | null;
   scale_text: string | null;
+  scale_denominator: number | null;
+  detail_scale_denominators: number[];
+  floor_inferred: boolean;
   included: boolean;
   confirmed: boolean;
 }
@@ -143,6 +146,7 @@ export interface BoqItemRead {
   norm_quantity?: NumericValue | null;
   unit_mapping_needs_review?: boolean;
   cad_review_required?: boolean;
+  cad_review_reasons?: string[];
   source_kb_item_id?: string | null;
   mapping_source: MappingSource;
   ai_confidence?: number | null;

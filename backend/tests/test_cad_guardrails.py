@@ -116,8 +116,14 @@ def test_architecture_only_is_domain_mismatch_and_empty_result(api):
     assert warnings["EMPTY_RESULT"] == "warning"
 
 
-def test_clean_drawing_has_no_warnings(api):
-    response = preview(api[0], "clean.dxf")
+def test_clean_framed_drawing_has_no_warnings(api, tmp_path):
+    doc = ezdxf.readfile(FIXTURES / "clean.dxf")
+    doc.modelspace().add_lwpolyline([(-1000, -1000), (13_000, -1000), (13_000, 9000), (-1000, 9000)],
+                                    close=True, dxfattribs={"layer": "FRAME"})
+    doc.modelspace().add_mtext("MẶT BẰNG TẦNG 1", dxfattribs={"insert": (100, 100)})
+    path = tmp_path / "clean-frame.dxf"
+    doc.saveas(path)
+    response = api[0].post("/drawings/parse-preview", files={"file": (path.name, path.read_bytes())})
     assert response.status_code == 200
     assert response.json()["warnings"] == []
 
@@ -131,7 +137,7 @@ def test_unrelated_far_entities_do_not_make_clean_units_suspect(api, tmp_path):
     response = api[0].post("/drawings/parse-preview", files={"file": (path.name, path.read_bytes())})
     assert response.status_code == 200
     result = response.json()
-    assert result["warnings"] == []
+    assert [w["code"] for w in result["warnings"]] == ["NO_SHEETS_DETECTED"]
     assert result["unit_scale_to_m"] == 0.001
     assert result["polylines"][0]["total_length_m"] == 15
 
@@ -151,7 +157,7 @@ def test_unframed_density_groups_do_not_create_plans(api, tmp_path):
     response = api[0].post("/drawings/parse-preview", files={"file": (path.name, path.read_bytes())})
     assert response.status_code == 200
     result = response.json()
-    assert not result["warnings"]
+    assert [w["code"] for w in result["warnings"]] == ["NO_SHEETS_DETECTED"]
     assert result["sheets"] == []
     assert result["polylines"][0]["segment_count"] == 32
     assert result["polylines"][0]["total_length_m"] == pytest.approx(32 * hypot(0.9, 0.6), abs=0.0001)
@@ -166,7 +172,7 @@ def test_short_touching_lines_are_not_exploded_dashes(api, tmp_path):
     path = tmp_path / "touching.dxf"
     doc.saveas(path)
     response = api[0].post("/drawings/parse-preview", files={"file": (path.name, path.read_bytes())})
-    assert response.json()["warnings"] == []
+    assert [w["code"] for w in response.json()["warnings"]] == ["NO_SHEETS_DETECTED"]
 
 
 def drawing_row(**overrides):
@@ -225,7 +231,7 @@ def test_confirming_units_remeasures_existing_boq(api, monkeypatch):
     response = client.patch(f"/drawings/{drawing.id}/units", json={"units_confirmed": 6})
     assert response.status_code == 200, response.text
     assert response.json()["units_confirmed"] == 6
-    assert response.json()["warnings"] == []
+    assert [w["code"] for w in response.json()["warnings"]] == ["NO_SHEETS_DETECTED"]
     assert entity.length_m == item.horizontal_qty == item.total_qty == 25
     assert item.material_cost == 250
     assert manual.horizontal_qty == 25
@@ -390,7 +396,7 @@ def test_s4c_inferred_floor_requires_sheet_confirmation_before_approval(api, tmp
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["code"] == "CAD_SHEETS_UNCONFIRMED"
     assert inferred.floor_inferred and not anchor.floor_inferred
-    assert any("xác nhận" in reason for reason in
+    assert any("xác nhận" in reason.casefold() for reason in
                client.get(f"/drawings/{drawing.id}/boq").json()[0]["cad_review_reasons"])
 
     confirm = f"/drawings/{drawing.id}/sheets/confirm"

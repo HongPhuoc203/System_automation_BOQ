@@ -51,9 +51,9 @@ function click(text, selector = "button") {
     ")); button?.click(); return Boolean(button)})()");
 }
 
-function holdSheetSave() {
+function holdCadSaves() {
   const originalFetch = window.fetch.bind(window);
-  const test = window.phase4c = { exports: 0, held: false, release: null, recount: false };
+  const test = window.phase4c = { exports: 0, held: false, release: null, recount: false, releaseRule: null };
   window.fetch = async (input, init) => {
     const url = input.toString();
     if (url.includes("/export?")) {
@@ -66,6 +66,10 @@ function holdSheetSave() {
       test.recount = true;
       const result = await (await originalFetch(url.replace(/\/sheets$/, "/status"))).json();
       return Response.json({ ...result, status: "PENDING", parse_summary: { sheet_recount_pending: true } });
+    }
+    if (url.endsWith("/cad-block-rules") && init?.method === "PUT") {
+      await new Promise((resolve) => { test.releaseRule = resolve; });
+      return Response.json(JSON.parse(init.body));
     }
     if (test.recount && url.endsWith("/status")) {
       const result = await (await originalFetch(input, init)).json();
@@ -85,7 +89,7 @@ try {
   await waitFor("[...document.querySelectorAll('summary')].some(e=>e.getClientRects().length && e.textContent.includes('Tờ bản vẽ ('))");
   await click("Tờ bản vẽ", "summary");
   await waitFor("[...document.querySelectorAll('button')].some(e=>e.getClientRects().length && e.textContent==='Tính lại' && !e.disabled)");
-  await evaluate("(" + holdSheetSave.toString() + ")()");
+  await evaluate("(" + holdCadSaves.toString() + ")()");
   assert.equal(await evaluate("(()=>{const button=[...document.querySelectorAll('button')].find(e=>e.getClientRects().length && e.textContent==='Tính lại' && !e.disabled);button?.click();return !!button})()"), true);
   await waitFor("window.phase4c.held");
   const exportButton = "[...document.querySelectorAll('button')].find(e=>e.getClientRects().length && e.textContent.includes('Xuất Báo giá Tư nhân'))";
@@ -103,6 +107,18 @@ try {
   await click("Xuất Báo giá Tư nhân");
   assert.equal(await waitFor("window.phase4c.exports"), 1, "Export should resume after recount");
   console.log("PASS: browser export waits for the sheet save and recount.");
+
+  await click("Quy tắc block", "summary");
+  await evaluate("(()=>{const field=[...document.querySelectorAll('input[aria-label=\"Tên block\"]')].find(e=>e.getClientRects().length);Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,'E2E-RACE');field.dispatchEvent(new Event('input',{bubbles:true}));})()");
+  await click("Lưu quy tắc");
+  await waitFor("Boolean(window.phase4c.releaseRule)");
+  const disabledWhileSavingRule = await evaluate(exportButton + "?.disabled");
+  await click("Xuất Báo giá Tư nhân");
+  assert.equal(await evaluate("window.phase4c.exports"), 1, "A rule save must also block export");
+  assert.equal(disabledWhileSavingRule, true);
+  await evaluate("window.phase4c.releaseRule()");
+  await waitFor("(" + exportButton + ")?.disabled === false");
+  console.log("PASS: browser export waits for the block rule save.");
 } finally {
   socket.close();
 }

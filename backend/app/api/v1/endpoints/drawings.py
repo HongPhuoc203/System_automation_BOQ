@@ -27,12 +27,15 @@ from app.schemas.boq import (
     ProjectCreate,
     ProjectModeUpdate,
     ProjectRead,
+    SheetConfirmation,
     SheetEdit,
+    SheetRead,
 )
 from app.services.cad_confirmation import parse_confirmed_drawing, update_confirmed_quantities
 from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
 from app.services.cad_parser import CadParserService
-from app.services.cad_sheet_store import effective_rules, rule_query, sheet_query, sheet_region
+from app.services.cad_sheet_store import effective_rules, refresh_stored_sheet_metadata, rule_query, sheet_query, sheet_region
+from app.services.cad_sheets import scale_denominator
 from app.services.calculator import BoqCalculatorService
 from app.services.dwg_converter import convert_dwg_to_dxf
 from app.services.storage import storage_service
@@ -349,13 +352,15 @@ async def confirm_drawing_units(
         raise HTTPException(409, "Không tìm thấy DXF đã chuyển đổi để tính lại khối lượng.")
 
     try:
+        refresh_metadata = not (drawing.parse_summary or {}).get("sheet_metadata_checked")
         if (drawing.parse_summary or {}).get("sheet_takeoff"):
-            sheets = [sheet_region(sheet) for sheet in await db.scalars(sheet_query(drawing.id))]
+            stored_sheets = list(await db.scalars(sheet_query(drawing.id)))
             rules = effective_rules(await db.scalars(rule_query(project.id)))
         else:
-            sheets, rules = [], {}
+            stored_sheets, rules = [], {}
         parsed = await run_in_threadpool(parse_confirmed_drawing, dxf_key, payload.units_confirmed,
-                                         sheets=sheets, block_rules=rules)
+                                         sheets=[sheet_region(sheet) for sheet in stored_sheets], block_rules=rules,
+                                         refresh_sheet_metadata=refresh_metadata)
     except CAD_INPUT_ERRORS as exc:
         logger.exception("Could not remeasure drawing %s", drawing_id)
         raise HTTPException(422, CAD_INPUT_ERROR_MESSAGE) from exc
@@ -363,6 +368,8 @@ async def confirm_drawing_units(
         await update_confirmed_quantities(db, drawing, project, parsed)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+    if refresh_metadata:
+        refresh_stored_sheet_metadata(stored_sheets, parsed.sheets)
 
     render_key = f"drawings/{drawing.id}/render-units-{payload.units_confirmed}.json"
     await run_in_threadpool(storage_service.upload_json, render_key, parsed.render_json)
@@ -377,11 +384,32 @@ async def confirm_drawing_units(
     return drawing
 
 
-@router.get("/drawings/{drawing_id}/sheets", response_model=list[SheetEdit])
+@router.get("/drawings/{drawing_id}/sheets", response_model=list[SheetRead])
 async def list_sheets(drawing_id: UUID, db: AsyncSession = Depends(get_async_db)):
     if await db.get(Drawing, drawing_id) is None:
         raise HTTPException(404, "Không tìm thấy bản vẽ.")
     return list(await db.scalars(sheet_query(drawing_id)))
+
+
+@router.post("/drawings/{drawing_id}/sheets/confirm", response_model=list[SheetRead])
+async def confirm_sheets(drawing_id: UUID, payload: SheetConfirmation, db: AsyncSession = Depends(get_async_db)):
+    drawing = await db.get(Drawing, drawing_id)
+    if drawing is None:
+        raise HTTPException(404, "Không tìm thấy bản vẽ.")
+    await db.get(Project, drawing.project_id, with_for_update=True)
+    drawing = await db.get(Drawing, drawing_id, with_for_update=True, populate_existing=True)
+    if drawing is None:
+        raise HTTPException(404, "Không tìm thấy bản vẽ.")
+    if drawing.status != DrawingStatus.CALCULATED:
+        raise HTTPException(409, "Chờ tính xong bản vẽ trước khi xác nhận tờ.")
+    sheets = list(await db.scalars(sheet_query(drawing_id)))
+    selected = [sheet for sheet in sheets if (sheet.included if payload.all_included else sheet.id == payload.sheet_id)]
+    if not payload.all_included and not selected:
+        raise HTTPException(404, "Không tìm thấy tờ bản vẽ.")
+    for sheet in selected:
+        sheet.confirmed = True
+    await db.commit()
+    return sheets
 
 
 @router.patch("/drawings/{drawing_id}/sheets", response_model=DrawingStatusRead)
@@ -395,8 +423,18 @@ async def update_sheets(drawing_id: UUID, edits: list[SheetEdit], db: AsyncSessi
     if len({edit.id for edit in edits}) != len(edits) or any(edit.id not in sheets for edit in edits):
         raise HTTPException(422, "Có mã tờ trùng hoặc không thuộc bản vẽ.")
     for edit in edits:
-        for name, value in edit.model_dump(exclude={"id"}, mode="json").items():
-            setattr(sheets[edit.id], name, value)
+        sheet = sheets[edit.id]
+        if list(sheet.bounds) != list(edit.bounds):
+            sheet.frame_corners = []
+        if sheet.floor_guess != edit.floor_guess:
+            sheet.floor_inferred = False
+        if (tuple(sheet.bounds), sheet.floor_guess, sheet.workshop_guess, sheet.scale_text) != (
+            edit.bounds, edit.floor_guess, edit.workshop_guess, edit.scale_text
+        ):
+            sheet.confirmed = False
+        for name, value in edit.model_dump(exclude={"id", "confirmed"}, mode="json").items():
+            setattr(sheet, name, value)
+        sheet.scale_denominator = scale_denominator(edit.scale_text)
     drawing.status = DrawingStatus.PENDING
     drawing.error_message = None
     drawing.parse_summary = {**(drawing.parse_summary or {}), "sheet_recount_pending": True}

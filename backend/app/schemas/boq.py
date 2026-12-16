@@ -119,6 +119,23 @@ class SheetEdit(BaseModel):
         return self
 
 
+class SheetRead(SheetEdit):
+    floor_inferred: bool = False
+    scale_denominator: int | None = None
+    detail_scale_denominators: list[int] = Field(default_factory=list)
+
+
+class SheetConfirmation(BaseModel):
+    sheet_id: UUID | None = None
+    all_included: bool = False
+
+    @model_validator(mode="after")
+    def check_selection(self):
+        if (self.sheet_id is not None) == self.all_included:
+            raise ValueError("Chọn một tờ hoặc tất cả các tờ đang bóc tách.")
+        return self
+
+
 class CadBlockRuleEdit(BaseModel):
     block_name: str = Field(min_length=1, max_length=255)
     scope: Literal["project", "global"] = "project"
@@ -152,6 +169,7 @@ class BoqItemRead(BaseModel):
     norm_unit: Optional[str] = None
     unit_mapping_needs_review: bool = False
     cad_review_required: bool = False
+    cad_review_reasons: list[str] = Field(default_factory=list)
     source_kb_item_id: Optional[UUID] = None
     mapping_source: str
     ai_confidence: Optional[float]

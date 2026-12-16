@@ -193,7 +193,7 @@ export function ProjectBar({
                     <span aria-hidden="true">▾</span>
                   </summary>
                   <div className="absolute right-0 z-20 mt-2 w-64 rounded-lg border border-slate-200 bg-white p-1 shadow-lg">
-                    <button type="button" disabled={exportingType !== null}
+                    <button type="button" disabled={exportDisabled || exportingType !== null}
                       onClick={(event) => {
                         event.currentTarget.closest("details")?.removeAttribute("open");
                         void onExportExcel(otherMode);

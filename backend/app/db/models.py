@@ -240,6 +240,10 @@ class Sheet(Base):
     floor_guess: Mapped[Optional[str]] = mapped_column(String(120))
     workshop_guess: Mapped[Optional[str]] = mapped_column(String(120))
     scale_text: Mapped[Optional[str]] = mapped_column(String(80))
+    scale_denominator: Mapped[Optional[int]] = mapped_column(Integer)
+    floor_inferred: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    detail_scale_denominators: Mapped[list[int]] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    frame_corners: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
     included: Mapped[bool] = mapped_column(Boolean)
     confirmed: Mapped[bool] = mapped_column(Boolean)
 

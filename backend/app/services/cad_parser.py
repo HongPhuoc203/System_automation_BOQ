@@ -398,13 +398,14 @@ class CadParserService:
         sheets: list[SheetRegion] | None = None,
         block_rules: dict[str, dict[str, Any]] | None = None,
         drawing_id: UUID | None = None,
+        refresh_sheet_metadata: bool = False,
     ) -> ParsedCadResult:
         """
         Parse a DXF file from disk, clean entities, count blocks, measure polylines
         grouped by layer, attach ATTRIB/nearest text annotations via R-tree, and produce
         lightweight 2D JSON for frontend rendering.
         """
-        from app.services.cad_sheets import SheetTakeoff, detect_sheets, is_title_insert
+        from app.services.cad_sheets import SheetTakeoff, caption_scale, detect_sheets, fold, is_title_insert, scale_denominator
 
         path = Path(file_path)
         if not path.exists():
@@ -429,6 +430,12 @@ class CadParserService:
         detected = sheets is None
         if detected:
             sheets = detect_sheets(doc, scale_to_m, style_fonts, drawing_id)
+        elif refresh_sheet_metadata:
+            for sheet in sheets:
+                ratio = scale_denominator(sheet.scale_text) or caption_scale(sheet.caption, sheet.type_guess)
+                if ratio and sheet.scale_text is None:
+                    sheet.scale_text = f"1:{ratio}"
+                sheet.scale_denominator = ratio
         takeoff = SheetTakeoff(sheets, scale_to_m, settings.CAD_SHEET_DEDUP_TOLERANCE_M)
         frame_handles = {handle for sheet in sheets for handle in sheet.frame_handles}
         rules = {name.casefold(): rule for name, rule in (block_rules or {}).items()}
@@ -468,11 +475,13 @@ class CadParserService:
             candidates[entity.dxf.handle] = (name, sheet, point, rule)
             if sheet is not None or not sheets:
                 raw_counts[name.casefold()] += 1
-        if detected:
-            takeoff.infer_floors((name.casefold(), sheet, point) for name, sheet, point, _ in candidates.values())
+        if detected or refresh_sheet_metadata:
+            takeoff.infer_floors(((name.casefold(), sheet, point) for name, sheet, point, _ in candidates.values()),
+                                 legacy=not detected)
         high_counts = {key: count for key, count in raw_counts.items() if count > 100 and rules.get(key, {}).get("action") != "map"}
         block_sheets = defaultdict(dict)
         route_sheets = defaultdict(dict)
+        pipe_circles = defaultdict(int)
 
         # 2. Extract and count INSERT blocks + measure linear entities
         block_buckets: dict[tuple[str, str], dict[str, Any]] = defaultdict(
@@ -609,6 +618,10 @@ class CadParserService:
                 parts = list(takeoff.route_parts(measured)) if sheets else [(None, measured)]
                 seg_len_m = sum(part.length for _, part in parts)
                 if seg_len_m <= 1e-6:
+                    continue
+                if dxftype == "CIRCLE":
+                    if re.search(r"(?:^|[\W_])(?:PIPE|PIPING|ONG|CONDENSATE)(?=$|[\W_])", fold(layer_name)):
+                        pipe_circles[layer_name] += 1
                     continue
                 centroid = parts[0][1].centroid
                 for sheet, part in parts:
@@ -756,10 +769,20 @@ class CadParserService:
             "ignored_arch_layers_count": len(ignored_arch_layers),
             "ignored_arch_layers": sorted(ignored_arch_layers)[:50],
             "sheet_takeoff": True,
+            "sheet_scales": list(takeoff.scale_checks(confirmed_units if confirmed_units is not None else insunits)),
+            "sheet_metadata_checked": True,
         }
 
         warnings = warning_detector.finish(empty=not block_aggregates and not polyline_aggregates)
         warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
+        if not sheets:
+            warnings.append(CadWarning(code="NO_SHEETS_DETECTED", severity="warning",
+                                       message="Không tìm thấy khung tờ. Đã tính toàn bản vẽ, chưa gộp thiết bị trùng giữa các tờ.",
+                                       suggestion="Kiểm tra tổng khối lượng và phạm vi bản vẽ trước khi chốt BOQ."))
+        for layer, count in sorted(pipe_circles.items()):
+            warnings.append(CadWarning(code="PIPE_CIRCLES_IGNORED", severity="info", layer=layer,
+                                       message=f"Đã bỏ qua {count} đường tròn khi đo chiều dài ống trên lớp {layer}.",
+                                       suggestion="Kiểm tra các ký hiệu tròn nếu cần bóc tách riêng.", value={"count": count}))
         names = {name.casefold(): name for name, _, _, _ in candidates.values()}
         for key, count in sorted(high_counts.items()):
             warnings.append(CadWarning(code="UNMAPPED_HIGH_COUNT_BLOCK", severity="warning", block=names[key],

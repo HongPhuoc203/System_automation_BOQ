@@ -25,11 +25,12 @@ from app.db.models import (
 )
 from app.db.session import get_async_db
 from app.schemas.boq import ApproveBoqRequest, BoqItemRead, BoqItemUpdate, CommercialQuoteOptions
+from app.services.cad_sheet_store import sheet_query, unconfirmed_repeat_labels
 from app.services.cad_warnings import warning_applies
 from app.services.calculator import BoqCalculatorService
 from app.services.excel_exporter import excel_exporter_service
 from app.services.units import cad_quantity_unit, is_compatible_cad_unit, norm_quantity_divisor
-from app.services.work_list import project_quote_rows
+from app.services.work_list import project_quote_rows, row_role
 
 router = APIRouter(tags=["BOQ & Excel Export"])
 
@@ -54,15 +55,33 @@ def check_cad_unit(entity: ExtractedEntity | None, unit: str) -> None:
         raise HTTPException(422, f"Đơn vị {unit!r} không phù hợp với khối lượng CAD ({expected}).")
 
 
-def boq_with_cad_review(item: BoqItem, drawing: Drawing | None) -> BoqItemRead:
+async def load_review_sheets(db, drawing):
+    if drawing is not None and any(warning["code"] == "REPEATED_ACROSS_SHEETS" for warning in drawing.warnings or []):
+        return list(await db.scalars(sheet_query(drawing.id)))
+    return []
+
+
+def sheet_review_message(labels):
+    return f"Xác nhận tờ {', '.join(labels)} trước khi duyệt khối lượng đã gộp trùng."
+
+
+def boq_with_cad_review(item: BoqItem, drawing: Drawing | None, sheets=()) -> BoqItemRead:
     output = BoqItemRead.model_validate(item)
     if drawing is None:
         return output
+    reasons = []
+    unconfirmed = unconfirmed_repeat_labels(item, drawing, sheets)
     if drawing.units_confirmed is None:
-        return output.model_copy(update={"is_approved": False, "approved_by": None, "cad_review_required": True})
-    return output.model_copy(update={"cad_review_required": not item.is_approved and any(
-        warning_applies(warning, item.layer_name, item.block_name) for warning in drawing.warnings or []
-    )})
+        reasons.append("Xác nhận đơn vị bản vẽ trước khi duyệt khối lượng CAD.")
+    if unconfirmed:
+        reasons.append(sheet_review_message(unconfirmed))
+    if reasons:
+        return output.model_copy(update={"is_approved": False, "approved_by": None, "cad_review_required": True,
+                                         "cad_review_reasons": reasons})
+    if not item.is_approved:
+        reasons.extend(dict.fromkeys(warning["message"] for warning in drawing.warnings or []
+                                     if warning_applies(warning, item.layer_name, item.block_name)))
+    return output.model_copy(update={"cad_review_required": bool(reasons), "cad_review_reasons": reasons})
 
 
 @router.get("/drawings/{drawing_id}/boq", response_model=list[BoqItemRead])
@@ -76,7 +95,8 @@ async def get_drawing_boq(drawing_id: UUID, db: AsyncSession = Depends(get_async
         .where(BoqItem.drawing_id == drawing_id, BoqItem.sheet_excluded.is_(False))
         .order_by(BoqItem.system_category, BoqItem.layer_name)
     )
-    return [boq_with_cad_review(item, drawing) for item in result.scalars().all()]
+    sheets = await load_review_sheets(db, drawing)
+    return [boq_with_cad_review(item, drawing, sheets) for item in result.scalars().all()]
 
 
 @router.post("/boq/{boq_item_id}/approve", response_model=BoqItemRead)
@@ -89,6 +109,11 @@ async def approve_boq_item(
     drawing = await db.get(Drawing, item.drawing_id)
     if drawing is not None and drawing.units_confirmed is None:
         raise HTTPException(409, "Xác nhận đơn vị bản vẽ trước khi duyệt khối lượng CAD.")
+    sheets = await load_review_sheets(db, drawing)
+    unconfirmed = unconfirmed_repeat_labels(item, drawing, sheets) if drawing is not None else []
+    if unconfirmed:
+        raise HTTPException(409, {"code": "CAD_SHEETS_UNCONFIRMED", "message": sheet_review_message(unconfirmed),
+                                  "sheets": unconfirmed})
 
     norm_res = await db.execute(
         select(NormCatalog)
@@ -163,7 +188,7 @@ async def approve_boq_item(
 
     await db.commit()
     await db.refresh(item)
-    return boq_with_cad_review(item, drawing)
+    return boq_with_cad_review(item, drawing, sheets)
 
 
 @router.patch("/boq/{boq_item_id}", response_model=BoqItemRead, summary="Sửa trực tiếp khối lượng hoặc đơn giá trên dòng BOQ")
@@ -277,7 +302,8 @@ async def update_boq_item(
 
     await db.commit()
     await db.refresh(item)
-    return boq_with_cad_review(item, await db.get(Drawing, item.drawing_id))
+    drawing = await db.get(Drawing, item.drawing_id)
+    return boq_with_cad_review(item, drawing, await load_review_sheets(db, drawing))
 
 
 @router.post(
@@ -339,28 +365,59 @@ async def copy_boq_item_from_kb(
 
     await db.commit()
     await db.refresh(boq_item)
-    return boq_with_cad_review(boq_item, await db.get(Drawing, boq_item.drawing_id))
+    drawing = await db.get(Drawing, boq_item.drawing_id)
+    return boq_with_cad_review(boq_item, drawing, await load_review_sheets(db, drawing))
 
 
-def cad_export_override(project_id: UUID, drawings: list[Drawing], kind: str, confirmation: str | None):
-    if any((drawing.parse_summary or {}).get("sheet_recount_pending") for drawing in drawings):
+async def cad_export_override(db, project_id: UUID, drawings: dict, items: list[BoqItem], kind: str,
+                              confirmation: str | None):
+    if any((drawing.parse_summary or {}).get("sheet_recount_pending") for drawing in drawings.values()):
         raise HTTPException(409, "Cần tính xong khối lượng theo tờ trước khi xuất báo giá.")
     blocking = []
-    for drawing in sorted(drawings, key=lambda drawing: str(drawing.id)):
+    for drawing in sorted(drawings.values(), key=lambda drawing: str(drawing.id)):
         errors = [warning for warning in drawing.warnings or [] if warning["severity"] == "error"]
         if errors:
             blocking.append({"drawing_id": str(drawing.id), "filename": drawing.filename, "warnings": errors})
-    if not blocking:
+    pending = []
+    count = 0
+    sheets_by_drawing = {}
+    for item in items:
+        drawing = drawings.get(item.drawing_id)
+        if item.sheet_excluded or drawing is None:
+            continue
+        if drawing.id not in sheets_by_drawing:
+            sheets_by_drawing[drawing.id] = await load_review_sheets(db, drawing)
+        view = boq_with_cad_review(item, drawing, sheets_by_drawing[drawing.id])
+        if view.cad_review_required and not view.is_approved:
+            count += 1
+            if len(pending) < 5:
+                pending.append({"id": str(item.id), "description": item.description, "filename": drawing.filename,
+                                "layer": item.layer_name, "block": item.block_name, "reasons": view.cad_review_reasons})
+    if not blocking and not count:
         return None
 
     confirmed_by = unquote(confirmation or "").strip()
+    review = {"code": "CAD_REVIEW_PENDING", "message": f"Còn {count} dòng BOQ CAD cần kiểm tra trước khi xuất báo giá.",
+              "count": count, "rows": pending}
     if not confirmed_by or len(confirmed_by) > 128 or not confirmed_by.isprintable():
+        if count:
+            raise HTTPException(409, {**review, "drawings": blocking})
         raise HTTPException(409, {
             "code": "CAD_WARNINGS_UNRESOLVED",
             "message": "Còn lỗi bản vẽ CAD chưa xử lý. Cần xác nhận rõ ràng để xuất báo giá.",
             "drawings": blocking,
         })
-    return CadExportOverride(project_id=project_id, export_kind=kind, confirmed_by=confirmed_by, warnings=blocking)
+    return CadExportOverride(project_id=project_id, export_kind=kind, confirmed_by=confirmed_by,
+                             warnings=([review] if count else []) + blocking)
+
+
+def included_work_list_cad(items, work_rows):
+    if not items:
+        return []
+    ids = {cad_id for row in work_rows if row_role(row) == "BILLABLE"
+           if (decision := row.get("decision")) and decision["quantity_source"] != "EXCLUDED"
+           for cad_id in decision["cad_ids"]}
+    return [item for item in items if str(item.id) in ids]
 
 
 async def record_cad_export_override(db: AsyncSession, event: CadExportOverride | None) -> None:
@@ -384,13 +441,13 @@ async def export_drawing_excel(
         raise HTTPException(status_code=404, detail="Drawing not found.")
 
     project = await db.get(Project, drawing.project_id)
-    event = cad_export_override(project.id, [drawing], "drawing_excel", cad_confirmation)
     items_res = await db.execute(
         select(BoqItem)
         .where(BoqItem.drawing_id == drawing_id, BoqItem.sheet_excluded.is_(False))
         .order_by(BoqItem.system_category, BoqItem.layer_name)
     )
     items = list(items_res.scalars().all())
+    event = await cad_export_override(db, project.id, {drawing.id: drawing}, items, "drawing_excel", cad_confirmation)
 
     resolved_type = output_type or project.quote_type
     xlsx_bytes = excel_exporter_service.export_boq(
@@ -424,7 +481,8 @@ async def export_project_boq(
     db: AsyncSession = Depends(get_async_db),
 ):
     project, drawings_by_id, items = await load_project_export_data(project_id, db)
-    event = cad_export_override(project_id, list(drawings_by_id.values()), "project_excel", cad_confirmation)
+    review_items = included_work_list_cad(items, project.work_list) if project.work_list else items
+    event = await cad_export_override(db, project_id, drawings_by_id, review_items, "project_excel", cad_confirmation)
     resolved_type = output_type or project.quote_type
     if project.work_list:
         try:
@@ -452,9 +510,10 @@ async def export_commercial_quote(
     db: AsyncSession = Depends(get_async_db),
 ):
     project, drawings_by_id, cad = await load_project_export_data(project_id, db)
-    event = cad_export_override(project_id, list(drawings_by_id.values()), "commercial_excel", cad_confirmation)
     selected_sheets = set(options.sheets)
     rows = [row for row in project.work_list or [] if row["sheet"] in selected_sheets]
+    event = await cad_export_override(db, project_id, drawings_by_id, included_work_list_cad(cad, rows),
+                                      "commercial_excel", cad_confirmation)
     if {row["sheet"] for row in rows} != selected_sheets:
         raise HTTPException(422, "Phạm vi báo giá có sheet chưa được nhập.")
     try:

@@ -67,6 +67,8 @@ export function WorkListPanel({
   section = "all",
   onSummaryChange,
   onGoToExport,
+  finalExportDisabled = false,
+  canStartFinalExport,
 }: {
   projectId: string;
   quoteType: QuoteType;
@@ -75,6 +77,8 @@ export function WorkListPanel({
   section?: WorkListSection;
   onSummaryChange?: (summary: WorkListSummary) => void;
   onGoToExport?: () => void;
+  finalExportDisabled?: boolean;
+  canStartFinalExport?: () => Promise<boolean>;
 }) {
   const [showImport, setShowImport] = useState(false);
   const [noListChosen, setNoListChosen] = useState(false);
@@ -503,6 +507,8 @@ export function WorkListPanel({
             scope={exportScope}
             onScopeChange={setExportScope}
             defaultOpen={section === "export"}
+            disabled={finalExportDisabled}
+            canStart={canStartFinalExport}
           />
         )}
 
@@ -565,12 +571,16 @@ function CommercialExportForm({
   scope,
   onScopeChange,
   defaultOpen = false,
+  disabled,
+  canStart,
 }: {
   projectId: string;
   sheets: string[];
   scope: string[];
   onScopeChange: (next: string[]) => void;
   defaultOpen?: boolean;
+  disabled: boolean;
+  canStart?: () => Promise<boolean>;
 }) {
   const [customer, setCustomer] = useState("");
   const [validity, setValidity] = useState("");
@@ -586,6 +596,7 @@ function CommercialExportForm({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (disabled || (canStart && !await canStart())) return;
     setBusy(true);
     setError("");
     setDownloaded("");
@@ -630,7 +641,7 @@ function CommercialExportForm({
         </div>
         {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
         {downloaded && <p role="status" className="text-sm text-teal-900">Đã xuất {downloaded}</p>}
-        <button type="submit" className={buttonClass} disabled={busy || !scope.length}>{busy ? "Đang xuất…" : "Xuất báo giá gửi khách"}</button>
+        <button type="submit" className={buttonClass} disabled={busy || disabled || !scope.length}>{busy ? "Đang xuất…" : "Xuất báo giá gửi khách"}</button>
       </form>
     </details>
   );

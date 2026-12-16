@@ -25,7 +25,10 @@ from app.services.ai_mapper import AiNormMapperService
 from app.services.cad_confirmation import parse_confirmed_drawing
 from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
 from app.services.cad_parser import CadParserService
-from app.services.cad_sheet_store import apply_sheet_breakdown, effective_rules, rule_query, sheet_query, sheet_region
+from app.services.cad_sheet_store import (
+    apply_sheet_breakdown, effective_rules, refresh_stored_sheet_metadata, rule_query, sheet_query, sheet_region,
+    unconfirmed_repeat_labels,
+)
 from app.services.cad_vertical import drawing_drop_points
 from app.services.calculator import BoqCalculatorService, ElevationConfig
 from app.services.dwg_converter import convert_dwg_to_dxf
@@ -78,12 +81,16 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                 parser = CadParserService()
                 stored_sheets = list(db.scalars(sheet_query(drawing.id)))
                 block_rules = effective_rules(db.scalars(rule_query(drawing.project_id)))
+                refresh_metadata = not (drawing.parse_summary or {}).get("sheet_metadata_checked")
                 parsed = parser.parse_dxf_file(dxf_local, confirmed_units=drawing.units_confirmed,
                                                sheets=[sheet_region(sheet) for sheet in stored_sheets] or None,
-                                               block_rules=block_rules, drawing_id=drawing.id)
+                                               block_rules=block_rules, drawing_id=drawing.id,
+                                               refresh_sheet_metadata=refresh_metadata)
                 if not stored_sheets:
                     for region in parsed.sheets:
                         db.add(Sheet(drawing_id=drawing.id, **asdict(region)))
+                elif refresh_metadata:
+                    refresh_stored_sheet_metadata(stored_sheets, parsed.sheets)
 
                 # Upload lightweight render JSON for Frontend
                 render_key = f"drawings/{drawing.id}/render.json"
@@ -190,6 +197,8 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
                 select(BoqItem).where(BoqItem.drawing_id == drawing.id)
             ))
             items = {(item.layer_name, item.block_name): item for item in existing_rows}
+            previously_deduplicated = {item.id for item in existing_rows
+                                       if any(part.get("saved_count") for part in item.sheet_breakdown or [])}
             entity_keys = {(entity.layer_name, entity.block_name) for entity in entities}
             missing = items.keys() - entity_keys
             sheet_takeoff = (drawing.parse_summary or {}).get("sheet_takeoff", False)
@@ -240,6 +249,9 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
             drop_points, vertical_warnings = drawing_drop_points(entities)
             drawing.warnings = [warning for warning in drawing.warnings or []
                                 if warning["code"] != "VERTICAL_UNDETERMINED"] + vertical_warnings
+            review_sheets = list(db.scalars(sheet_query(drawing.id))) if any(
+                warning["code"] == "REPEATED_ACROSS_SHEETS" for warning in drawing.warnings
+            ) else []
 
             for entity in entities:
                 item = items[entity.layer_name, entity.block_name]
@@ -253,6 +265,11 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
                     layer_name=entity.layer_name,
                     nearest_text=entity.nearest_text,
                 )
+                if (item.is_approved and not item.has_manual_quantity and item.total_qty != qty_res.total_qty
+                        and (item.id in previously_deduplicated or unconfirmed_repeat_labels(item, drawing, review_sheets))):
+                    item.is_approved = False
+                    item.approved_by = None
+                    item.approved_at = None
                 BoqCalculatorService.refresh_boq_quantities(db, item, project, qty_res)
 
             drawing.status = DrawingStatus.CALCULATED

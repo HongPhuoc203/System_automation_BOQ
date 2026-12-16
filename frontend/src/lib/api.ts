@@ -32,6 +32,13 @@ export function saveCadSheets(drawingId: string, sheets: CadSheet[]) {
   });
 }
 
+export function confirmCadSheets(drawingId: string, sheetId?: string) {
+  return requestJson<CadSheet[]>("/drawings/" + drawingId + "/sheets/confirm", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(sheetId ? { sheet_id: sheetId } : { all_included: true }),
+  });
+}
+
 export function listCadBlockRules(projectId: string) {
   return requestJson<CadBlockRule[]>(`/projects/${projectId}/cad-block-rules`);
 }
@@ -52,6 +59,8 @@ export async function requestJson<T>(path: string, init?: RequestInit): Promise<
         detail = body.detail;
       } else if (Array.isArray(body?.detail)) {
         detail = body.detail.map((d: { msg?: string }) => d.msg || JSON.stringify(d)).join("; ");
+      } else if (typeof body?.detail?.message === "string") {
+        detail = body.detail.message;
       }
     } catch {
       // ignore non-JSON error body
@@ -225,11 +234,13 @@ async function downloadExcel(path: string, fallbackFilename: string, init?: Requ
   let res = await fetch(`${API_BASE}${path}`, init);
   if (finalQuote && res.status === 409) {
     const detail = (await res.clone().json().catch(() => null))?.detail;
-    if (detail?.code === "CAD_WARNINGS_UNRESOLVED") {
-      const drawings = (detail.drawings as { filename: string; warnings: { code: string }[] }[])
+    if (detail?.code === "CAD_WARNINGS_UNRESOLVED" || detail?.code === "CAD_REVIEW_PENDING") {
+      const drawings = ((detail.drawings ?? []) as { filename: string; warnings: { code: string }[] }[])
         .map((drawing) => `${drawing.filename} · ${Array.from(new Set(drawing.warnings.map((warning) => warning.code))).join(", ")}`);
+      const rows = ((detail.rows ?? []) as { filename: string; description: string; reasons: string[] }[])
+        .map((row) => [row.filename, row.description, ...row.reasons].join(" · "));
       const confirmedBy = window.prompt(
-        `${detail.message}\n${drawings.join("\n")}\n\nNhập tên của bạn để xác nhận vẫn xuất và ghi nhật ký.`,
+        [detail.message, ...drawings, ...rows, "", "Nhập tên của bạn để xác nhận vẫn xuất và ghi nhật ký."].join("\n"),
       )?.trim();
       if (!confirmedBy) throw new Error("Đã hủy xuất báo giá.");
       if (confirmedBy.length > 128) throw new Error("Tên xác nhận tối đa 128 ký tự.");

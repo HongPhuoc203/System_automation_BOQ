@@ -33,3 +33,29 @@ def sheet_region(row):
 def apply_sheet_breakdown(item: BoqItem, breakdown):
     item.sheet_breakdown = breakdown
     item.sheet_id = UUID(breakdown[0]["sheet_id"]) if len(breakdown) == 1 else None
+
+
+def refresh_stored_sheet_metadata(stored_sheets, parsed_sheets):
+    by_id = {sheet.id: sheet for sheet in parsed_sheets}
+    for sheet in stored_sheets:
+        parsed = by_id[sheet.id]
+        sheet.floor_inferred = parsed.floor_inferred
+        sheet.scale_denominator = parsed.scale_denominator
+        sheet.scale_text = parsed.scale_text
+
+
+def unconfirmed_repeat_labels(item, drawing, sheets):
+    if not item.block_name or not item.sheet_breakdown:
+        return []
+    contributing = {entry["sheet_id"] for entry in item.sheet_breakdown}
+    pending = set()
+    for warning in drawing.warnings or []:
+        if warning["code"] != "REPEATED_ACROSS_SHEETS" or warning.get("block", "").casefold() != item.block_name.casefold():
+            continue
+        value = warning.get("value", {})
+        related = [sheet for sheet in sheets if sheet.included and (
+            str(sheet.id) in value["sheet_ids"] if value.get("sheet_ids") else sheet.label in value.get("sheets", [])
+        )]
+        if any(str(sheet.id) in contributing for sheet in related):
+            pending.update(sheet.label for sheet in related if not sheet.confirmed)
+    return sorted(pending)
