@@ -5,10 +5,20 @@ from unittest.mock import patch
 
 from benchmarks import synthetic
 from benchmarks.quote import read_quote, reference_lines
+from benchmarks.report import quantities
 from benchmarks.run import CASES, read_case, register_heldout
 
 
 class BenchmarkTests(TestCase):
+    def test_layer_selector_preserves_accented_layer_identity(self):
+        rows = [
+            {"id": "matched", "layer_name": "ỐNG ĐỒNG", "block_name": None, "unit": "m", "total_qty": "4"},
+            {"id": "other", "layer_name": "ONG DONG", "block_name": None, "unit": "m", "total_qty": "20"},
+        ]
+        result, _, used = quantities([{"key": "test", "sheets": [], "rows": rows}], {"layer": "Ống đồng", "unit": "m"})
+        self.assertEqual(result, 4)
+        self.assertEqual(used, {("matched", None)})
+
     def test_synthetic_quote_groups_and_reference_text(self):
         config = read_case(CASES / "synthetic" / "case.yaml")
         with TemporaryDirectory() as tmp:

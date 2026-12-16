@@ -4,7 +4,7 @@ from collections import Counter
 from decimal import Decimal, ROUND_HALF_UP
 import re
 
-from .quote import NOT_DERIVABLE_RULES, folded, not_derivable, unit_kind
+from .quote import NOT_DERIVABLE_RULES, folded, not_derivable, text, unit_kind
 
 
 ZERO = Decimal(0)
@@ -32,7 +32,7 @@ def quantities(drawings, selector):
             block = (row["block_name"] or "").casefold()
             if unit_kind(row["unit"]) != unit or (selected_blocks and block not in selected_blocks):
                 continue
-            if selected_layer and folded(row["layer_name"]) != folded(selected_layer):
+            if selected_layer and text(row["layer_name"]).casefold() != text(selected_layer).casefold():
                 continue
             parts = row.get("sheet_breakdown") or []
             weight = selected_blocks.get(block, Decimal(1))

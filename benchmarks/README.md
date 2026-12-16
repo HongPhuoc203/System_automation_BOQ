@@ -12,6 +12,13 @@ python -m unittest benchmarks.test_benchmark
 
 Start the isolated `mande_e2e` Compose stack from the Phase 4B/4C rehearsal before a live run. The default Compose project is `mande_phase4b_e2e_20261216` and its backend port is `18000` on loopback. Use `--compose-project` and `--port` for another isolated setup. Restart the isolated API and workers after changing application code. The runner checks the Compose service labels, loopback port, database name on each service, and mounted backend Python sources against the Git checkout before it uploads drawings. The primary database cannot be the benchmark destination.
 
+On the current Windows workspace, start the already-created containers with their two isolated Compose files.
+
+```powershell
+$isolated = Join-Path $env:TEMP 'mande_phase4b_e2e_20261216'
+docker compose -p mande_phase4b_e2e_20261216 --env-file (Join-Path $isolated 'runtime.env') -f (Join-Path $isolated 'copy.yml') -f (Join-Path $isolated 'stack.yml') start postgres redis minio backend celery_cad_worker celery_ai_worker
+```
+
 Each run creates fresh named test projects, uploads the original case inputs through HTTP, waits for `CALCULATED`, applies the case's explicit CAD unit when set, and fetches sheets, BOQ and warnings. It keeps the test projects for inspection. The report captures runtime timings, drawing IDs, input SHA-256 hashes, the application commit and the checkout HEAD. Runtime images, external mapping credentials, and workbook versions can affect results. Keep those fixed for a comparison.
 
 ## Cases
