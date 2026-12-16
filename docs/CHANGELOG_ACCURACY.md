@@ -634,3 +634,27 @@ The real cases use the Phase 4A DXF conversions and PRIVATE reference quotes. Th
 
 - `fd8fe3fbaba9758094a8e10510bdf8699dc80a01` — `feat: add isolated CAD accuracy benchmarks`
 - `9390f0d9fa035f23e39adc344e0ed487c801d76b` — `fix: preserve exact CAD layer identity in benchmark`
+
+## Phase 6 — Read-only drawing quantity analysis
+
+`benchmarks/analysis/` verifies the saved BOQ against the isolated database, inspects CAD entities and schedules, and reports value-weighted accuracy and estimated quantity error. Detailed quote rows, entity handles, confidence levels and the ranked fix list are in the local ignored report. [Root-cause report](../benchmarks/reports/phase6_root_causes_20261216T075722Z.md), [source evidence](../benchmarks/reports/phase6-evidence.json), [switch trace](../benchmarks/reports/phase6-switch-placements.csv), [schedule quantities](../benchmarks/reports/phase6-table-quantities.csv)
+
+| Dev case | Known pre-tax VND | Accurate | Misquantified | Estimated quantity error | No CAD match | Not derivable in scope |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BN NUOC, scope-uncertain | 169,309,219 | 52,327,552 (30.91%) | 0 (0.00%) | 0 (0.00%) | 95,241,932 (56.25%) | 21,739,735 (12.84%) |
+| BN DIEN | 1,745,399,585 | 5,972,340 (0.34%) | 10,786,464 (0.62%) | 8,935,311 (0.51%) | 1,528,783,283 (87.59%) | 199,857,498 (11.45%) |
+| BG CN1-2F | 2,624,060,514 | 58,319,515 (2.22%) | 691,690,295 (26.36%) | 170,554,111 (6.50%) | 1,442,673,284 (54.98%) | 431,377,421 (16.44%) |
+
+BN DIEN S05 and S16 each lost all 14 switch candidates during deduplication. S03 and S14 retained them. The basement tray contours are nested in `dien 1` and `mang t1`. A high-count rule withheld the fluorescent basement light candidate, whose identity as the quoted LED remains unverified. The 1.5 m proximity probe linked 16 of 17 BN DIEN tray labels to at least one route and found no compatible route for the 30 BN NUOC pipe-size labels inside included plan frames.
+
+BG workshop 5 had no named condensate route in S06, S10 or S12. Its copper measured 1,175.5477 m against 763 m in the VRF schedules. Dissolving exact in-frame overlaps left 742.5976 m of distinct traces. These overlaps explain the scale of the difference. Separate pipes may legitimately share a trace. Four aligned VRF schedules and eight verified irregular schedules yielded 141 quantity records in total.
+
+The largest exposure in the reviewed population remains insufficiently attributed (R7). Schedule and label interpretation (R4), followed by nested tray geometry (R1), lead the findings with evidence for a general mechanism. Estimates use known workbook prices. Grouped anchors use a pooled quote rate, while the source report leaves individual system quantities blank. The analysis did not establish contractual allowances, unnamed workshop-5 condensate routes, exact equipment aliases, or a complete inventory of image-only or unresolved tables. BN NUOC still has a drawing/quote title mismatch.
+
+The read-only session matched 20 BG, 36 BN DIEN and 28 BN NUOC BOQ rows at revision `20261216_0007`. The application stayed at `9c3f5b65e33aaba665bf91b74f1231875d6e1e65`, and no recount, application test upload, migration or primary database access was needed. The isolated PostgreSQL service was stopped after extraction. [Extraction output](../benchmarks/reports/phase6-extract.log), [report validation output](../benchmarks/reports/phase6-report-checks.log)
+
+```text
+Ran 3 tests in 0.051s
+OK
+Report checks passed: quote buckets, evidence, ranking, 74 switch decisions, and 141 quantity records.
+```
