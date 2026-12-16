@@ -7,7 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+from uuid import UUID
 
 import ezdxf
 from ezdxf.entities import DXFEntity, Insert, MText, Text
@@ -27,6 +28,9 @@ from app.services.cad_warnings import (
 )
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from app.services.cad_sheets import SheetRegion
 
 IGNORED_LAYERS = {"defpoints", "ashade", "viewport", "viewports", "title", "titleblock", "border", "frame"}
 
@@ -328,6 +332,8 @@ class BlockAggregate:
     attributes: dict[str, Any] = field(default_factory=dict)
     sample_points_m: list[list[float]] = field(default_factory=list)
     vertical_layer_counts: dict[str, int] = field(default_factory=dict)
+    sheet_breakdown: list[dict[str, Any]] = field(default_factory=list)
+    mapped_item: str | None = None
 
 
 @dataclass(slots=True)
@@ -339,6 +345,7 @@ class PolylineAggregate:
     nearest_text: Optional[str] = None
     nearest_text_distance_m: Optional[float] = None
     bbox_m: Optional[list[float]] = None
+    sheet_breakdown: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -351,6 +358,7 @@ class ParsedCadResult:
     render_json: dict[str, Any]
     stats: dict[str, Any]
     warnings: list[CadWarning] = field(default_factory=list)
+    sheets: list[SheetRegion] = field(default_factory=list)
 
 
 class CadParserService:
@@ -387,12 +395,17 @@ class CadParserService:
         include_frozen_layers: bool = False,
         filter_architectural_layers: bool = True,
         confirmed_units: int | None = None,
+        sheets: list[SheetRegion] | None = None,
+        block_rules: dict[str, dict[str, Any]] | None = None,
+        drawing_id: UUID | None = None,
     ) -> ParsedCadResult:
         """
         Parse a DXF file from disk, clean entities, count blocks, measure polylines
         grouped by layer, attach ATTRIB/nearest text annotations via R-tree, and produce
         lightweight 2D JSON for frontend rendering.
         """
+        from app.services.cad_sheets import SheetTakeoff, detect_sheets, is_title_insert
+
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"DXF file not found: {path}")
@@ -413,6 +426,12 @@ class CadParserService:
         )
 
         style_fonts = self._collect_style_fonts(doc)
+        detected = sheets is None
+        if detected:
+            sheets = detect_sheets(doc, scale_to_m, style_fonts, drawing_id)
+        takeoff = SheetTakeoff(sheets, scale_to_m, settings.CAD_SHEET_DEDUP_TOLERANCE_M)
+        frame_handles = {handle for sheet in sheets for handle in sheet.frame_handles}
+        rules = {name.casefold(): rule for name, rule in (block_rules or {}).items()}
         active_layers, ignored_arch_layers = self._collect_active_layers(
             doc,
             include_frozen=include_frozen_layers,
@@ -423,6 +442,37 @@ class CadParserService:
         texts, text_rtree = self._build_text_index(
             msp, active_layers, scale_to_m, region_poly, style_fonts, filter_architectural_layers
         )
+        candidates = {}
+        raw_counts = defaultdict(int)
+        for entity in msp.query("INSERT"):
+            raw_layer = str(entity.dxf.layer)
+            layer = sanitize_utf8_text(raw_layer)
+            name = self._resolve_block_name(entity)
+            rule = rules.get(name.casefold(), {})
+            if is_title_insert(name) or is_legend_or_title_block(name) or self._is_xref_insert(doc, entity):
+                continue
+            if rule.get("action") == "ignore" or is_ignored_layer_name(layer, filter_architectural=False):
+                continue
+            if active_layers is not None and raw_layer not in active_layers and layer not in active_layers:
+                if rule.get("action") != "map" or not is_ignored_layer_name(layer) or (
+                    doc.layers.has_entry(raw_layer) and (
+                        not doc.layers.get(raw_layer).is_on() or (not include_frozen_layers and doc.layers.get(raw_layer).is_frozen())
+                    )
+                ):
+                    continue
+            insert = entity.ocs().to_wcs(entity.dxf.insert) if sheets else entity.dxf.insert
+            point = Point(float(insert.x) * scale_to_m, float(insert.y) * scale_to_m)
+            if region_poly is not None and not region_poly.contains(point):
+                continue
+            sheet = takeoff.sheet_at(point) if sheets else None
+            candidates[entity.dxf.handle] = (name, sheet, point, rule)
+            if sheet is not None or not sheets:
+                raw_counts[name.casefold()] += 1
+        if detected:
+            takeoff.infer_floors((name.casefold(), sheet, point) for name, sheet, point, _ in candidates.values())
+        high_counts = {key: count for key, count in raw_counts.items() if count > 100 and rules.get(key, {}).get("action") != "map"}
+        block_sheets = defaultdict(dict)
+        route_sheets = defaultdict(dict)
 
         # 2. Extract and count INSERT blocks + measure linear entities
         block_buckets: dict[tuple[str, str], dict[str, Any]] = defaultdict(
@@ -472,12 +522,14 @@ class CadParserService:
             architectural_layer = not ignored_layer and is_ignored_layer_name(layer_name)
             dxftype = entity.dxftype()
             me_entity = warning_detector.observe_content(entity, layer_name, architectural_layer, ignored_layer)
-            if ignored_layer or (filter_architectural_layers and architectural_layer):
+            candidate = candidates.get(entity.dxf.handle) if dxftype == "INSERT" else None
+            explicitly_mapped = candidate is not None and candidate[3].get("action") == "map"
+            if ignored_layer or (filter_architectural_layers and architectural_layer and not explicitly_mapped):
                 ignored_arch_layers.add(layer_name)
                 if architectural_layer and me_entity and dxftype == "INSERT":
                     warning_detector.skipped_devices[layer_name] += 1
                 continue
-            if active_layers is not None and raw_layer not in active_layers and layer_name not in active_layers:
+            if not explicitly_mapped and active_layers is not None and raw_layer not in active_layers and layer_name not in active_layers:
                 continue
 
             if dxftype == "INSERT":
@@ -486,21 +538,31 @@ class CadParserService:
                     continue
 
                 block_name = self._resolve_block_name(entity)
-                if is_legend_or_title_block(block_name):
+                if is_legend_or_title_block(block_name) or is_title_insert(block_name):
                     legend_blocks_skipped += 1
                     continue
 
-                insert_pt = entity.dxf.insert
-                x_m = float(insert_pt.x) * scale_to_m
-                y_m = float(insert_pt.y) * scale_to_m
-
-                if region_poly is not None and not region_poly.contains(Point(x_m, y_m)):
+                if candidate is None:
                     continue
+                block_name, sheet, point, rule = candidate
+                x_m, y_m = point.x, point.y
+                attribs = self._extract_insert_attribs(entity, style_fonts)
+                render_blocks.append({"layer": layer_name, "name": block_name, "x": round(x_m, 3),
+                                      "y": round(y_m, 3), "attribs": attribs})
+                if (sheets and sheet is None) or block_name.casefold() in high_counts:
+                    continue
+                if sheet is not None:
+                    breakdown = block_sheets[layer_name, block_name].setdefault(str(sheet.id), {
+                        "sheet_id": str(sheet.id), "label": sheet.label, "count": 0, "saved_count": 0,
+                    })
+                    if rule.get("deduplicate", True) and takeoff.is_repeat(block_name, sheet, point):
+                        breakdown["saved_count"] += 1
+                        continue
+                    breakdown["count"] += 1
 
                 warning_detector.observe_insert(entity, layer_name, block_name)
                 placements.append((layer_name, block_name, Point(x_m, y_m)))
                 layers_seen.add(layer_name)
-                attribs = self._extract_insert_attribs(entity, style_fonts)
                 attrib_summary = self._summarize_attribs(attribs)
 
                 bucket = block_buckets[(layer_name, block_name)]
@@ -532,16 +594,6 @@ class CadParserService:
                 global_max_x = max(global_max_x, x_m)
                 global_max_y = max(global_max_y, y_m)
 
-                render_blocks.append(
-                    {
-                        "layer": layer_name,
-                        "name": block_name,
-                        "x": round(x_m, 3),
-                        "y": round(y_m, 3),
-                        "attribs": attribs,
-                    }
-                )
-
             elif dxftype in LINE_TYPES:
                 line_geom_m = self._entity_to_linestring_m(
                     entity, scale_to_m=scale_to_m, flattening_raw=flattening_raw
@@ -549,17 +601,23 @@ class CadParserService:
                 if line_geom_m is None or line_geom_m.length <= 1e-6:
                     continue
 
-                if region_poly is not None:
-                    clipped = line_geom_m.intersection(region_poly)
-                    if clipped.is_empty or clipped.length <= 1e-6:
-                        continue
-                    seg_len_m = float(clipped.length)
-                    centroid = clipped.centroid
-                    measured_routes.append((layer_name, clipped))
-                else:
-                    seg_len_m = float(line_geom_m.length)
-                    centroid = line_geom_m.centroid
-                    measured_routes.append((layer_name, line_geom_m))
+                measured = line_geom_m.intersection(region_poly) if region_poly is not None else line_geom_m
+                render_polylines.append({"layer": layer_name, "type": dxftype, "length_m": round(measured.length, 4),
+                                         "points": [[round(x, 3), round(y, 3)] for x, y in line_geom_m.coords]})
+                if entity.dxf.handle in frame_handles:
+                    continue
+                parts = list(takeoff.route_parts(measured)) if sheets else [(None, measured)]
+                seg_len_m = sum(part.length for _, part in parts)
+                if seg_len_m <= 1e-6:
+                    continue
+                centroid = parts[0][1].centroid
+                for sheet, part in parts:
+                    measured_routes.append((layer_name, part))
+                    if sheet is not None:
+                        breakdown = route_sheets[layer_name].setdefault(str(sheet.id), {
+                            "sheet_id": str(sheet.id), "label": sheet.label, "length_m": 0.0,
+                        })
+                        breakdown["length_m"] += part.length
 
                 warning_detector.observe_line(entity, raw_layer, layer_name, line_geom_m, seg_len_m, architectural_layer)
                 layers_seen.add(layer_name)
@@ -590,18 +648,6 @@ class CadParserService:
                 global_max_x = max(global_max_x, maxx)
                 global_max_y = max(global_max_y, maxy)
 
-                coords_rounded = [
-                    [round(c[0], 3), round(c[1], 3)] for c in line_geom_m.coords
-                ]
-                render_polylines.append(
-                    {
-                        "layer": layer_name,
-                        "type": dxftype,
-                        "length_m": round(seg_len_m, 4),
-                        "points": coords_rounded,
-                    }
-                )
-
         # 3. Build deterministic aggregates
         vertical_layers = associate_layers(placements, measured_routes, settings.CAD_VERTICAL_ASSOCIATION_TOLERANCE_M)
         block_aggregates: list[BlockAggregate] = []
@@ -629,6 +675,10 @@ class CadParserService:
                     attributes=attrs_serialized,
                     sample_points_m=data["points_m"],
                     vertical_layer_counts=dict(vertical_layers[layer_name, block_name]),
+                    sheet_breakdown=list(block_sheets[layer_name, block_name].values()),
+                    mapped_item=rules[block_name.casefold()].get("item_name") if (
+                        rules.get(block_name.casefold(), {}).get("action") == "map"
+                    ) else None,
                 )
             )
 
@@ -660,6 +710,8 @@ class CadParserService:
                     nearest_text=common_text,
                     nearest_text_distance_m=avg_dist,
                     bbox_m=bbox,
+                    sheet_breakdown=[{**row, "length_m": round(row["length_m"], 4)}
+                                     for row in route_sheets[layer_name].values()],
                 )
             )
 
@@ -674,6 +726,9 @@ class CadParserService:
             else [0.0, 0.0, 0.0, 0.0]
         )
 
+        if sheets:
+            bounds = [min(sheet.bounds[0] for sheet in sheets) * scale_to_m, min(sheet.bounds[1] for sheet in sheets) * scale_to_m,
+                      max(sheet.bounds[2] for sheet in sheets) * scale_to_m, max(sheet.bounds[3] for sheet in sheets) * scale_to_m]
         render_json = {
             "units": "meters",
             "insunits": insunits,
@@ -700,10 +755,16 @@ class CadParserService:
             "legend_blocks_skipped": legend_blocks_skipped,
             "ignored_arch_layers_count": len(ignored_arch_layers),
             "ignored_arch_layers": sorted(ignored_arch_layers)[:50],
+            "sheet_takeoff": True,
         }
 
-        warnings = warning_detector.finish(insunits, confirmed_units is not None,
-                                           empty=not block_aggregates and not polyline_aggregates)
+        warnings = warning_detector.finish(empty=not block_aggregates and not polyline_aggregates)
+        warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
+        names = {name.casefold(): name for name, _, _, _ in candidates.values()}
+        for key, count in sorted(high_counts.items()):
+            warnings.append(CadWarning(code="UNMAPPED_HIGH_COUNT_BLOCK", severity="warning", block=names[key],
+                                       message=f"Block {names[key]} có {count} vị trí và đang chờ chọn hạng mục BOQ.",
+                                       suggestion="Ánh xạ block tới hạng mục hoặc đánh dấu bỏ qua.", value={"count": count}))
         render_json["warnings"] = warnings
         return ParsedCadResult(
             insunits=insunits,
@@ -714,6 +775,7 @@ class CadParserService:
             render_json=render_json,
             stats=stats,
             warnings=warnings,
+            sheets=sheets,
         )
 
     @staticmethod

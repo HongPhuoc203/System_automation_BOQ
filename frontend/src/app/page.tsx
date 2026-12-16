@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BoqTable } from "@/components/BoqTable";
 import { CadCanvasViewer } from "@/components/CadCanvasViewer";
+import { CadSheetsPanel } from "@/components/CadSheetsPanel";
 import { DrawingCadReview } from "@/components/CadWarningsPanel";
 import { DrawingSidebar } from "@/components/DrawingSidebar";
 import { KbDrawer } from "@/components/KbDrawer";
@@ -35,6 +36,7 @@ import {
 import type {
   BoqItemRead,
   BoqItemUpdate,
+  CadSheet,
   CadUnit,
   CadWarning,
   DrawingStatusRead,
@@ -83,6 +85,7 @@ export default function HomePage() {
 
   const [drawings, setDrawings] = useState<DrawingStatusRead[]>([]);
   const [activeDrawingId, setActiveDrawingId] = useState<string>("");
+  const [sheetFocus, setSheetFocus] = useState<{ drawingId: string; bounds: CadSheet["bounds"] } | null>(null);
   const [boqItems, setBoqItems] = useState<BoqItemRead[]>([]);
   const [selectedBoqId, setSelectedBoqId] = useState<string | null>(null);
 
@@ -566,6 +569,7 @@ export default function HomePage() {
     setBoqItems([]);
     setSelectedBoqId(null);
     setWarningFocus(null);
+    setSheetFocus(null);
     setRenderData(null);
   };
 
@@ -575,11 +579,24 @@ export default function HomePage() {
   };
 
   const cadReview = activeDrawing && (
-    <DrawingCadReview key={`${activeDrawing.id}:${activeDrawing.units_confirmed}`} drawing={activeDrawing}
-      confirming={confirmingUnits} onConfirm={handleConfirmUnits}
-      onFocus={(warning) => { setWarningFocus({ drawingId: activeDrawing.id, warning }); setShowCanvas(true); }} />
+    <>
+      <DrawingCadReview key={`${activeDrawing.id}:${activeDrawing.units_confirmed}`} drawing={activeDrawing}
+        confirming={confirmingUnits} onConfirm={handleConfirmUnits}
+        onFocus={(warning) => { setSheetFocus(null); setWarningFocus({ drawingId: activeDrawing.id, warning }); setShowCanvas(true); }} />
+      <CadSheetsPanel key={activeDrawing.id} drawing={activeDrawing}
+        onFocus={(sheet) => {
+          setSheetFocus(sheet ? { drawingId: activeDrawing.id, bounds: sheet.bounds } : null);
+          setWarningFocus(null);
+          setShowCanvas(true);
+        }}
+        onUpdated={(updated) => setDrawings((previous) => previous.map((drawing) => drawing.id === updated.id ? updated : drawing))} />
+    </>
   );
+  const drawingScale = Number(activeDrawing?.unit_scale_to_m ?? 1);
+  const frameBounds = sheetFocus?.drawingId === activeDrawingId
+    ? sheetFocus.bounds.map((coordinate) => coordinate * drawingScale) as CadSheet["bounds"] : undefined;
   const cadViewer = <CadCanvasViewer renderData={renderData} selectedItem={selectedBoqItem} loading={loadingRender}
+    frameBounds={frameBounds}
     warningFocus={warningFocus?.drawingId === activeDrawingId ? warningFocus.warning : undefined} />;
 
   const resetWorkspaceForProject = (id: string) => {

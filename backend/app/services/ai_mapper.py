@@ -141,6 +141,7 @@ class AiNormMapperService:
                         MappingMemory.project_id.is_(None),
                     ),
                     MappingMemory.entity_type == entity.entity_type,
+                    MappingMemory.cad_block_rule.is_(None),
                     MappingMemory.layer_name == entity.layer_name,
                     MappingMemory.block_name == entity.block_name,
                 )

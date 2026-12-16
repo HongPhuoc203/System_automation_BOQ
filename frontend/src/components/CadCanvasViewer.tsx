@@ -7,10 +7,11 @@ interface CadCanvasViewerProps {
   renderData: RenderJsonPayload | null;
   selectedItem: BoqItemRead | null;
   warningFocus?: Pick<CadWarning, "layer" | "block">;
+  frameBounds?: RenderJsonPayload["bounds_m"];
   loading: boolean;
 }
 
-export function CadCanvasViewer({ renderData, selectedItem, warningFocus, loading }: CadCanvasViewerProps) {
+export function CadCanvasViewer({ renderData, selectedItem, warningFocus, frameBounds, loading }: CadCanvasViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeLayer = warningFocus ? warningFocus.layer : selectedItem?.layer_name;
   const activeBlock = warningFocus ? warningFocus.block : selectedItem?.block_name;
@@ -33,7 +34,7 @@ export function CadCanvasViewer({ renderData, selectedItem, warningFocus, loadin
     ctx.fillStyle = "#0f172a";
     ctx.fillRect(0, 0, width, height);
 
-    const [minX, minY, maxX, maxY] = renderData.bounds_m;
+    const [minX, minY, maxX, maxY] = frameBounds ?? renderData.bounds_m;
     const spanX = Math.max(maxX - minX, 1);
     const spanY = Math.max(maxY - minY, 1);
     const pad = 28;
@@ -95,7 +96,13 @@ export function CadCanvasViewer({ renderData, selectedItem, warningFocus, loadin
       const [tx, ty] = toPx(t.x, t.y);
       ctx.fillText(t.text, tx + 4, ty - 4);
     }
-  }, [renderData, activeLayer, activeBlock, warningFocus, loading]);
+    if (frameBounds) {
+      const [x, y] = toPx(minX, maxY);
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x, y, (maxX - minX) * scale, (maxY - minY) * scale);
+    }
+  }, [renderData, activeLayer, activeBlock, warningFocus, frameBounds, loading]);
 
   return (
     <div className="rounded-lg border border-slate-200 bg-white p-3 shadow-sm">

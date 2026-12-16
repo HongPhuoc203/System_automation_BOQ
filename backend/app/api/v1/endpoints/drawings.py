@@ -13,22 +13,26 @@ from uuid import UUID
 import ezdxf
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import delete, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
-from app.db.models import BoqItem, CadFileFormat, Drawing, DrawingStatus, NormCatalog, Project, QuoteType
+from app.db.models import BoqItem, CadFileFormat, Drawing, DrawingStatus, EntityType, MappingMemory, NormCatalog, Project, QuoteType
 from app.db.session import get_async_db
 from app.schemas.boq import (
     DrawingStatusRead,
+    CadBlockRuleEdit,
     DrawingUnitsUpdate,
     ElevationConfigUpdate,
     ProjectCreate,
     ProjectModeUpdate,
     ProjectRead,
+    SheetEdit,
 )
 from app.services.cad_confirmation import parse_confirmed_drawing, update_confirmed_quantities
 from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
 from app.services.cad_parser import CadParserService
+from app.services.cad_sheet_store import effective_rules, rule_query, sheet_query, sheet_region
 from app.services.calculator import BoqCalculatorService
 from app.services.dwg_converter import convert_dwg_to_dxf
 from app.services.storage import storage_service
@@ -217,6 +221,7 @@ async def parse_dxf_preview(
         "layers_found": parsed.layers_found,
         "stats": parsed.stats,
         "warnings": parsed.warnings,
+        "sheets": parsed.sheets,
         "blocks": [
             {
                 "layer_name": b.layer_name,
@@ -344,7 +349,13 @@ async def confirm_drawing_units(
         raise HTTPException(409, "Không tìm thấy DXF đã chuyển đổi để tính lại khối lượng.")
 
     try:
-        parsed = await run_in_threadpool(parse_confirmed_drawing, dxf_key, payload.units_confirmed)
+        if (drawing.parse_summary or {}).get("sheet_takeoff"):
+            sheets = [sheet_region(sheet) for sheet in await db.scalars(sheet_query(drawing.id))]
+            rules = effective_rules(await db.scalars(rule_query(project.id)))
+        else:
+            sheets, rules = [], {}
+        parsed = await run_in_threadpool(parse_confirmed_drawing, dxf_key, payload.units_confirmed,
+                                         sheets=sheets, block_rules=rules)
     except CAD_INPUT_ERRORS as exc:
         logger.exception("Could not remeasure drawing %s", drawing_id)
         raise HTTPException(422, CAD_INPUT_ERROR_MESSAGE) from exc
@@ -364,6 +375,71 @@ async def confirm_drawing_units(
     await db.commit()
     await db.refresh(drawing)
     return drawing
+
+
+@router.get("/drawings/{drawing_id}/sheets", response_model=list[SheetEdit])
+async def list_sheets(drawing_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    if await db.get(Drawing, drawing_id) is None:
+        raise HTTPException(404, "Không tìm thấy bản vẽ.")
+    return list(await db.scalars(sheet_query(drawing_id)))
+
+
+@router.patch("/drawings/{drawing_id}/sheets", response_model=DrawingStatusRead)
+async def update_sheets(drawing_id: UUID, edits: list[SheetEdit], db: AsyncSession = Depends(get_async_db)):
+    drawing = await db.get(Drawing, drawing_id, with_for_update=True)
+    if drawing is None:
+        raise HTTPException(404, "Không tìm thấy bản vẽ.")
+    if drawing.status not in {DrawingStatus.CALCULATED, DrawingStatus.FAILED}:
+        raise HTTPException(409, "Chờ bản vẽ xử lý xong trước khi tính lại theo tờ.")
+    sheets = {sheet.id: sheet for sheet in await db.scalars(sheet_query(drawing_id))}
+    if len({edit.id for edit in edits}) != len(edits) or any(edit.id not in sheets for edit in edits):
+        raise HTTPException(422, "Có mã tờ trùng hoặc không thuộc bản vẽ.")
+    for edit in edits:
+        for name, value in edit.model_dump(exclude={"id"}, mode="json").items():
+            setattr(sheets[edit.id], name, value)
+    drawing.status = DrawingStatus.PENDING
+    drawing.error_message = None
+    drawing.parse_summary = {**(drawing.parse_summary or {}), "sheet_recount_pending": True}
+    await db.commit()
+    try:
+        drawing.celery_task_id = process_cad_drawing_task.delay(str(drawing_id)).id
+    except Exception as exc:
+        logger.exception("Could not enqueue sheet takeoff for %s", drawing_id)
+        drawing.status = DrawingStatus.FAILED
+        drawing.error_message = "Không thể đưa bản vẽ vào hàng chờ. Vui lòng thử tính lại."
+        await db.commit()
+        raise HTTPException(503, drawing.error_message) from exc
+    await db.commit()
+    await db.refresh(drawing)
+    return drawing
+
+
+@router.get("/projects/{project_id}/cad-block-rules", response_model=list[CadBlockRuleEdit])
+async def list_cad_block_rules(project_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    if await db.get(Project, project_id) is None:
+        raise HTTPException(404, "Không tìm thấy dự án.")
+    return [CadBlockRuleEdit(block_name=row.block_name, scope="global" if row.project_id is None else "project",
+                             **row.cad_block_rule) for row in await db.scalars(rule_query(project_id))]
+
+
+@router.put("/projects/{project_id}/cad-block-rules", response_model=CadBlockRuleEdit)
+async def save_cad_block_rule(project_id: UUID, payload: CadBlockRuleEdit, db: AsyncSession = Depends(get_async_db)):
+    if await db.get(Project, project_id) is None:
+        raise HTTPException(404, "Không tìm thấy dự án.")
+    rule = payload.model_dump(exclude={"block_name", "scope"}, exclude_none=True)
+    if payload.action != "map":
+        rule.pop("item_name", None)
+    else:
+        rule["item_name"] = payload.item_name.strip()
+    stmt = insert(MappingMemory).values(
+        project_id=project_id if payload.scope == "project" else None,
+        entity_type=EntityType.BLOCK, layer_name="", block_name=payload.block_name.strip().casefold(),
+        norm_code="", cad_block_rule=rule,
+    ).on_conflict_do_update(index_elements=[MappingMemory.project_id, MappingMemory.block_name],
+                            index_where=MappingMemory.cad_block_rule.is_not(None), set_={"cad_block_rule": rule})
+    await db.execute(stmt)
+    await db.commit()
+    return payload
 
 
 @router.patch("/drawings/{drawing_id}/elevations", response_model=DrawingStatusRead)

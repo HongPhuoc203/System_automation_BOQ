@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -17,12 +18,14 @@ from app.db.models import (
     EntityType,
     ExtractedEntity,
     Project,
+    Sheet,
 )
 from app.db.session import SyncSessionLocal
 from app.services.ai_mapper import AiNormMapperService
 from app.services.cad_confirmation import parse_confirmed_drawing
 from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
 from app.services.cad_parser import CadParserService
+from app.services.cad_sheet_store import apply_sheet_breakdown, effective_rules, rule_query, sheet_query, sheet_region
 from app.services.cad_vertical import drawing_drop_points
 from app.services.calculator import BoqCalculatorService, ElevationConfig
 from app.services.dwg_converter import convert_dwg_to_dxf
@@ -73,7 +76,14 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                 db.commit()
 
                 parser = CadParserService()
-                parsed = parser.parse_dxf_file(dxf_local, confirmed_units=drawing.units_confirmed)
+                stored_sheets = list(db.scalars(sheet_query(drawing.id)))
+                block_rules = effective_rules(db.scalars(rule_query(drawing.project_id)))
+                parsed = parser.parse_dxf_file(dxf_local, confirmed_units=drawing.units_confirmed,
+                                               sheets=[sheet_region(sheet) for sheet in stored_sheets] or None,
+                                               block_rules=block_rules, drawing_id=drawing.id)
+                if not stored_sheets:
+                    for region in parsed.sheets:
+                        db.add(Sheet(drawing_id=drawing.id, **asdict(region)))
 
                 # Upload lightweight render JSON for Frontend
                 render_key = f"drawings/{drawing.id}/render.json"
@@ -81,6 +91,8 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                 drawing.render_json_s3_key = render_key
                 drawing.insunits = parsed.insunits
                 drawing.unit_scale_to_m = Decimal(str(parsed.unit_scale_to_m))
+                if (drawing.parse_summary or {}).get("sheet_recount_pending"):
+                    parsed.stats["sheet_recount_pending"] = True
                 drawing.parse_summary = parsed.stats
                 drawing.warnings = parsed.warnings
                 drawing.error_message = None
@@ -102,7 +114,8 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                             attributes=blk.attributes,
                             geometry_meta={"sample_points_m": blk.sample_points_m,
                                            "vertical_layer_counts": blk.vertical_layer_counts,
-                                           "vertical_tolerance_m": settings.CAD_VERTICAL_ASSOCIATION_TOLERANCE_M},
+                                           "vertical_tolerance_m": settings.CAD_VERTICAL_ASSOCIATION_TOLERANCE_M,
+                                           "sheet_breakdown": blk.sheet_breakdown, "mapped_item": blk.mapped_item},
                         )
                     )
 
@@ -118,7 +131,7 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                             nearest_text=poly.nearest_text,
                             nearest_text_distance_m=poly.nearest_text_distance_m,
                             attributes={"segment_count": poly.segment_count},
-                            geometry_meta={"bbox_m": poly.bbox_m},
+                            geometry_meta={"bbox_m": poly.bbox_m, "sheet_breakdown": poly.sheet_breakdown},
                         )
                     )
 
@@ -178,8 +191,13 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
             ))
             items = {(item.layer_name, item.block_name): item for item in existing_rows}
             entity_keys = {(entity.layer_name, entity.block_name) for entity in entities}
-            if len(items) != len(existing_rows) or len(entity_keys) != len(entities) or items.keys() - entity_keys:
+            missing = items.keys() - entity_keys
+            sheet_takeoff = (drawing.parse_summary or {}).get("sheet_takeoff", False)
+            if len(items) != len(existing_rows) or len(entity_keys) != len(entities) or (missing and not sheet_takeoff):
                 raise ValueError("Đối tượng CAD đã thay đổi hoặc trùng khóa. Cần kiểm tra các dòng BOQ trước khi tính lại.")
+            for key in missing:
+                items[key].sheet_excluded = True
+                apply_sheet_breakdown(items[key], [])
 
             elevations = ElevationConfig.for_drawing(drawing, project)
 
@@ -187,6 +205,8 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
             for entity in entities:
                 key = (entity.layer_name, entity.block_name)
                 item = items.get(key)
+                metadata = entity.geometry_meta or {}
+                mapped_item = metadata.get("mapped_item")
                 if item is None:
                     norm, norm_code, source, system, confidence, reason = mapper.map_entity(
                         db=db, entity=entity, project_id=project.id, pricing_date=project.pricing_date,
@@ -204,6 +224,15 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
                     )
                     db.add(item)
                     items[key] = item
+                if mapped_item:
+                    if item.cad_rule_previous_description is None:
+                        item.cad_rule_previous_description = item.description
+                    item.description = mapped_item
+                elif item.cad_rule_previous_description is not None:
+                    item.description = item.cad_rule_previous_description
+                    item.cad_rule_previous_description = None
+                item.sheet_excluded = False
+                apply_sheet_breakdown(item, metadata.get("sheet_breakdown", []))
                 entity.system_category = item.system_category
                 item.extracted_entity_id = entity.id
 
@@ -227,6 +256,8 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
                 BoqCalculatorService.refresh_boq_quantities(db, item, project, qty_res)
 
             drawing.status = DrawingStatus.CALCULATED
+            if (drawing.parse_summary or {}).get("sheet_recount_pending"):
+                drawing.parse_summary = {key: value for key, value in drawing.parse_summary.items() if key != "sheet_recount_pending"}
             drawing.error_message = None
             db.commit()
             return {"status": "CALCULATED", "drawing_id": drawing_id, "items": len(entities)}
@@ -245,7 +276,7 @@ def _load_missing_vertical_associations(drawing: Drawing, entities: list[Extract
     tolerance = settings.CAD_VERTICAL_ASSOCIATION_TOLERANCE_M
     missing = [entity for entity in entities if entity.entity_type == EntityType.BLOCK
                and (entity.geometry_meta or {}).get("vertical_tolerance_m") != tolerance]
-    if not missing or not drawing.dxf_s3_key:
+    if not missing or not drawing.dxf_s3_key or (drawing.parse_summary or {}).get("sheet_takeoff"):
         return
     try:
         parsed = parse_confirmed_drawing(drawing.dxf_s3_key, drawing.units_confirmed)

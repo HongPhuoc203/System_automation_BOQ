@@ -73,7 +73,7 @@ async def get_drawing_boq(drawing_id: UUID, db: AsyncSession = Depends(get_async
 
     result = await db.execute(
         select(BoqItem)
-        .where(BoqItem.drawing_id == drawing_id)
+        .where(BoqItem.drawing_id == drawing_id, BoqItem.sheet_excluded.is_(False))
         .order_by(BoqItem.system_category, BoqItem.layer_name)
     )
     return [boq_with_cad_review(item, drawing) for item in result.scalars().all()]
@@ -134,6 +134,7 @@ async def approve_boq_item(
             select(MappingMemory).where(
                 and_(
                     MappingMemory.project_id == mem_project_id,
+                    MappingMemory.cad_block_rule.is_(None),
                     MappingMemory.entity_type == entity.entity_type,
                     MappingMemory.layer_name == entity.layer_name,
                     MappingMemory.block_name == entity.block_name,
@@ -175,7 +176,10 @@ async def update_boq_item(
     entity = await db.get(ExtractedEntity, item.extracted_entity_id) if item.extracted_entity_id else None
 
     if payload.description is not None:
-        item.description = payload.description
+        if item.cad_rule_previous_description is None:
+            item.description = payload.description
+        else:
+            item.cad_rule_previous_description = payload.description
     if payload.specification is not None:
         item.specification = payload.specification
     if payload.brand_origin is not None:
@@ -339,6 +343,8 @@ async def copy_boq_item_from_kb(
 
 
 def cad_export_override(project_id: UUID, drawings: list[Drawing], kind: str, confirmation: str | None):
+    if any((drawing.parse_summary or {}).get("sheet_recount_pending") for drawing in drawings):
+        raise HTTPException(409, "Cần tính xong khối lượng theo tờ trước khi xuất báo giá.")
     blocking = []
     for drawing in sorted(drawings, key=lambda drawing: str(drawing.id)):
         errors = [warning for warning in drawing.warnings or [] if warning["severity"] == "error"]
@@ -381,7 +387,7 @@ async def export_drawing_excel(
     event = cad_export_override(project.id, [drawing], "drawing_excel", cad_confirmation)
     items_res = await db.execute(
         select(BoqItem)
-        .where(BoqItem.drawing_id == drawing_id)
+        .where(BoqItem.drawing_id == drawing_id, BoqItem.sheet_excluded.is_(False))
         .order_by(BoqItem.system_category, BoqItem.layer_name)
     )
     items = list(items_res.scalars().all())
@@ -476,7 +482,7 @@ async def load_project_export_data(project_id: UUID, db: AsyncSession):
     if drawings:
         items_res = await db.execute(
             select(BoqItem)
-            .where(BoqItem.drawing_id.in_(list(drawings_by_id.keys())))
+            .where(BoqItem.drawing_id.in_(list(drawings_by_id.keys())), BoqItem.sheet_excluded.is_(False))
             .order_by(BoqItem.system_category, BoqItem.layer_name)
         )
         items = list(items_res.scalars().all())

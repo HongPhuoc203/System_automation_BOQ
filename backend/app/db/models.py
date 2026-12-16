@@ -226,6 +226,24 @@ class Drawing(TimestampMixin, Base):
 # ==============================================================================
 # 3. ExtractedEntity (Raw geometric aggregation from ezdxf/shapely/rtree)
 # ==============================================================================
+class Sheet(Base):
+    __tablename__ = "cad_sheets"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    drawing_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("drawings.id", ondelete="CASCADE"), index=True)
+    label: Mapped[str] = mapped_column(String(80))
+    caption: Mapped[str] = mapped_column(Text)
+    bounds: Mapped[list[float]] = mapped_column(JSONB)
+    frame_handles: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    type_guess: Mapped[str] = mapped_column(String(24))
+    discipline_guess: Mapped[Optional[str]] = mapped_column(String(120))
+    floor_guess: Mapped[Optional[str]] = mapped_column(String(120))
+    workshop_guess: Mapped[Optional[str]] = mapped_column(String(120))
+    scale_text: Mapped[Optional[str]] = mapped_column(String(80))
+    included: Mapped[bool] = mapped_column(Boolean)
+    confirmed: Mapped[bool] = mapped_column(Boolean)
+
+
 class ExtractedEntity(TimestampMixin, Base):
     __tablename__ = "extracted_entities"
 
@@ -399,6 +417,10 @@ class BoqItem(TimestampMixin, Base):
     extracted_entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("extracted_entities.id", ondelete="SET NULL"), nullable=True
     )
+    sheet_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("cad_sheets.id", ondelete="SET NULL"))
+    sheet_breakdown: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    sheet_excluded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    cad_rule_previous_description: Mapped[Optional[str]] = mapped_column(Text)
 
     system_category: Mapped[SystemCategory] = mapped_column(
         SAEnum(SystemCategory, native_enum=False, length=32),
@@ -545,9 +567,10 @@ class MappingMemory(TimestampMixin, Base):
     block_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     text_pattern: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
-    norm_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("norm_catalogs.id", ondelete="CASCADE"), nullable=False
+    norm_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("norm_catalogs.id", ondelete="CASCADE"), nullable=True
     )
+    cad_block_rule: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB(none_as_null=True))
     norm_code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
 
     hit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -560,6 +583,8 @@ class MappingMemory(TimestampMixin, Base):
     norm: Mapped["NormCatalog"] = relationship()
 
     __table_args__ = (
+        Index("uq_mapping_memory_cad_block_rule", "project_id", "block_name", unique=True,
+              postgresql_nulls_not_distinct=True, postgresql_where=cad_block_rule.is_not(None)),
         Index(
             "ix_mapping_memory_lookup",
             "project_id",

@@ -236,6 +236,16 @@ export function BoqTable({
                         )}
                       </div>
                       <div className="mt-1 font-medium text-slate-900">{item.description}</div>
+                      {!!item.sheet_breakdown?.length && (
+                        <ul className="mt-1 space-y-0.5 text-[11px] text-slate-600" aria-label="Khối lượng theo tờ">
+                          {item.sheet_breakdown.map((sheet) => (
+                            <li key={sheet.sheet_id}>
+                              {sheet.label} · {formatQty(sheet.length_m ?? sheet.count ?? 0)} {sheet.length_m != null ? "m" : item.unit}
+                              {!!sheet.saved_count && ` · gộp ${sheet.saved_count} vị trí trùng`}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                       {item.unit_mapping_needs_review && (
                         <p className="mt-1 text-xs font-medium text-amber-800" title={item.ai_reason ?? undefined}>
                           Cần ghép lại định mức do đơn vị CAD khác loại

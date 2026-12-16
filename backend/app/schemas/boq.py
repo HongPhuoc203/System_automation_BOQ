@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Any, Literal, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, computed_field, model_validator
 
 from app.db.models import QuoteType
 from app.services.cad_warnings import CadWarning
@@ -97,11 +97,51 @@ class DrawingUnitsUpdate(BaseModel):
     units_confirmed: Literal[1, 2, 4, 5, 6]
 
 
+class SheetEdit(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    label: str = Field(min_length=1, max_length=80)
+    caption: str = Field(max_length=4000)
+    bounds: tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
+    type_guess: Literal["plan", "detail", "schematic", "legend", "index", "unknown"]
+    discipline_guess: str | None = Field(max_length=120)
+    floor_guess: str | None = Field(max_length=120)
+    workshop_guess: str | None = Field(max_length=120)
+    scale_text: str | None = Field(max_length=80)
+    included: bool
+    confirmed: bool
+
+    @model_validator(mode="after")
+    def check_bounds(self):
+        a, b, c, d = self.bounds
+        if c <= a or d <= b:
+            raise ValueError("Khung cần tọa độ tối đa lớn hơn tối thiểu.")
+        return self
+
+
+class CadBlockRuleEdit(BaseModel):
+    block_name: str = Field(min_length=1, max_length=255)
+    scope: Literal["project", "global"] = "project"
+    action: Literal["default", "map", "ignore"] | None = None
+    item_name: str | None = Field(default=None, max_length=250)
+    deduplicate: bool = True
+
+    @model_validator(mode="after")
+    def check_item(self):
+        if not self.block_name.strip():
+            raise ValueError("Cần nhập tên block.")
+        if self.action == "map" and not (self.item_name or "").strip():
+            raise ValueError("Cần nhập tên hạng mục BOQ.")
+        return self
+
+
 class BoqItemRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     drawing_id: UUID
+    sheet_id: UUID | None = None
+    sheet_breakdown: list[dict[str, Any]] | None = None
     system_category: str
     layer_name: str
     block_name: Optional[str]

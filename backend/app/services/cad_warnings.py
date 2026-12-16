@@ -10,7 +10,6 @@ from rtree import index
 from shapely.geometry import LineString, Point
 from typing_extensions import NotRequired, TypedDict
 
-from app.services.cad_plan_extents import PlanCluster, analyze_plan_extents, longest_side
 
 
 INSUNITS_TO_METERS = {0: 0.001, 1: 0.0254, 2: 0.3048, 4: 0.001, 5: 0.01, 6: 1.0}
@@ -36,19 +35,6 @@ class CadWarning(TypedDict):
 
 @dataclass(frozen=True, slots=True)
 class CadWarningConfig:
-    building_min_m: float = 3.0
-    building_max_m: float = 2000.0
-    inch_review_min_m: float = 200.0
-    inch_alternate_max_m: float = 100.0
-    inch_alternate_grid: float = 100.0
-    inch_alternate_grid_tolerance: float = 0.001
-    plan_trim_percent: float = 5.0
-    plan_grid_divisions: int = 48
-    plan_min_core_entities: int = 3
-    plan_min_view_entities: int = 8
-    plan_min_cluster_share: float = 0.03
-    plan_min_gap_cells: float = 2.0
-    plan_min_gap_fraction: float = 0.25
     suspect_layer_min_m: float = 10.0
     duplicate_tolerance_m: float = 0.001
     duplicate_transform_tolerance: float = 1e-6
@@ -80,8 +66,6 @@ class CadWarningDetector:
         self.config = config
         self.warnings: list[CadWarning] = []
         self.content = Counter()
-        self.extent_entities = []
-        self.counted_entities: set[int] = set()
         self.skipped_devices = Counter()
         self.suspect_lengths = defaultdict(float)
         self.dashes = defaultdict(list)
@@ -100,12 +84,9 @@ class CadWarningDetector:
             self.content["total"] += 1
             self.content["me"] += me
             self.content["architecture"] += building
-        if not ignored and (me or building or layer == "0") and (kind in LINE_TYPES or kind in {"INSERT", "HATCH"}):
-            self.extent_entities.append(entity)
         return me
 
     def observe_insert(self, entity, layer: str, block: str):
-        self.counted_entities.add(id(entity))
         name = str(entity.dxf.name)
         if name not in self.complex_blocks:
             definition = entity.block()
@@ -125,7 +106,6 @@ class CadWarningDetector:
 
     def observe_line(self, entity, raw_layer: str, layer: str, geometry: LineString,
                      counted_length_m: float, architectural: bool):
-        self.counted_entities.add(id(entity))
         linetype = entity.dxf.get("linetype", "BYLAYER").upper()
         if linetype == "BYLAYER" and self.doc.layers.has_entry(raw_layer):
             linetype = self.doc.layers.get(raw_layer).dxf.linetype.upper()
@@ -164,52 +144,6 @@ class CadWarningDetector:
 
         self.spatial_index.insert(len(self.geometries), (min_x, min_y, min_x, min_y))
         self.geometries.append((kind, geometry, attributes))
-
-    def _warn_about_units(self, insunits: int, raw_extent: float, full_extent: float):
-        if not math.isfinite(raw_extent) or raw_extent <= 0:
-            return
-        config = self.config
-        scale = INSUNITS_TO_METERS.get(insunits, INSUNITS_TO_METERS[0])
-        extent_m = raw_extent * scale
-        candidates = [unit for unit in (4, 5, 6) if config.building_min_m <= (
-            raw_extent * INSUNITS_TO_METERS[unit]
-        ) <= config.building_max_m]
-        metric_looking_inches = (
-            insunits == 1 and 4 in candidates and extent_m >= config.inch_review_min_m
-            and raw_extent * INSUNITS_TO_METERS[4] <= config.inch_alternate_max_m
-            and math.isclose(raw_extent, round(raw_extent / config.inch_alternate_grid) * config.inch_alternate_grid,
-                             rel_tol=0, abs_tol=config.inch_alternate_grid_tolerance)
-        )
-        if insunits in UNIT_NAMES and config.building_min_m <= extent_m <= config.building_max_m and not metric_looking_inches:
-            return
-        suggested = UNIT_NAMES[candidates[0]] if candidates else None
-        self.warnings.append(CadWarning(
-            code="UNITS_SUSPECT", severity="error",
-            message=f"Đơn vị bản vẽ cần xác minh. Kích thước đại diện theo khai báo khoảng {extent_m:.3g} m.",
-            value={"declared_extent_m": round(extent_m, 4), "suggested_unit": suggested,
-                   "candidate_units": [UNIT_NAMES[unit] for unit in candidates],
-                   "full_declared_extent_m": round(full_extent * scale, 4)},
-            suggestion=(f"Đo kiểm một kích thước đã biết và xác nhận đơn vị. Thử đối chiếu với {suggested}."
-                        if suggested else "Đo kiểm một kích thước đã biết và xác nhận đơn vị trong bản vẽ."),
-        ))
-
-    def _warn_about_separate_views(self, views: list[PlanCluster]):
-        clusters = []
-        sizes = []
-        for view in views:
-            min_x, min_y, max_x, max_y = view.bounds
-            size_m = [(max_x - min_x) * self.scale, (max_y - min_y) * self.scale]
-            sizes.append(f"{size_m[0]:.3g} × {size_m[1]:.3g} m")
-            clusters.append({"bounds_drawing_units": [round(coordinate, 4) for coordinate in view.bounds],
-                             "size_m": [round(dimension, 4) for dimension in size_m],
-                             "entity_count": view.entity_count, "counted_entities": view.counted_entities})
-        self.warnings.append(CadWarning(
-            code="MULTIPLE_PLAN_VIEWS", severity="warning",
-            message=f"Phát hiện {len(clusters)} vùng hình học tách nhau ({', '.join(sizes)}). "
-                    "Khối lượng từ các vùng đang được cộng chung và có thể bị tính cao.",
-            value={"clusters": clusters},
-            suggestion="Kiểm tra vùng nào là mặt bằng cần bóc tách và đối chiếu khối lượng trước khi chốt BOQ.",
-        ))
 
     def _dash_shortfall(self, segments: list[LineString]) -> float:
         config = self.config
@@ -251,19 +185,7 @@ class CadWarningDetector:
                 shortfall += sum(run_gaps)
         return shortfall
 
-    def finish(self, insunits: int, confirmed: bool, empty: bool) -> list[CadWarning]:
-        config = self.config
-        extents = analyze_plan_extents(
-            self.extent_entities, self.counted_entities, trim_percent=config.plan_trim_percent,
-            grid_divisions=config.plan_grid_divisions, min_core_entities=config.plan_min_core_entities,
-            min_view_entities=config.plan_min_view_entities, min_cluster_share=config.plan_min_cluster_share,
-            min_gap_cells=config.plan_min_gap_cells, min_gap_fraction=config.plan_min_gap_fraction,
-        )
-        if extents is not None:
-            if not confirmed:
-                self._warn_about_units(insunits, longest_side(extents.main_bounds), longest_side(extents.full_bounds))
-            if len(extents.separate_views) >= 2:
-                self._warn_about_separate_views(extents.separate_views)
+    def finish(self, empty: bool) -> list[CadWarning]:
         total = self.content["total"]
         if (total >= self.config.domain_min_entities and self.content["me"] / total <= self.config.domain_max_me_share
                 and self.content["architecture"] / total >= self.config.domain_min_arch_share):

@@ -13,8 +13,10 @@ from fastapi.testclient import TestClient
 from app.api.v1.endpoints import boq, drawings
 from app.db.models import BoqItem, Drawing, EntityType, ExtractedEntity, Project, QuoteType
 from app.db.session import get_async_db
+from app.services.cad_parser import CadParserService
 from app.services.dwg_converter import DwgConversionError
 from app.workers import tasks
+from sheet_fixture import make_sheet_fixture
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "bad_drawings"
@@ -72,17 +74,15 @@ def test_duplicates_report_extra_counts_and_length_without_deleting(api):
     assert result["polylines"][0]["total_length_m"] == 20
 
 
-@pytest.mark.parametrize(("name", "declared_length", "suggested_unit"), [
-    ("metres_declared_mm.dxf", 0.025, "m"),
-    ("mm_declared_inches.dxf", 254, "mm"),
+@pytest.mark.parametrize(("name", "declared_length"), [
+    ("metres_declared_mm.dxf", 0.025),
+    ("mm_declared_inches.dxf", 254),
 ])
-def test_suspect_units_do_not_change_measured_scale(api, name, declared_length, suggested_unit):
+def test_unframed_units_keep_the_declared_scale_pending_confirmation(api, name, declared_length):
     response = preview(api[0], name)
     assert response.status_code == 200
     result = response.json()
-    warning, = [entry for entry in result["warnings"] if entry["code"] == "UNITS_SUSPECT"]
-    assert warning["severity"] == "error"
-    assert warning["value"]["suggested_unit"] == suggested_unit
+    assert not any(entry["code"] == "UNITS_SUSPECT" for entry in result["warnings"])
     assert result["polylines"][0]["total_length_m"] == declared_length
 
 
@@ -136,7 +136,7 @@ def test_unrelated_far_entities_do_not_make_clean_units_suspect(api, tmp_path):
     assert result["polylines"][0]["total_length_m"] == 15
 
 
-def test_dense_views_warn_and_preserve_summed_quantities(api, tmp_path):
+def test_unframed_density_groups_do_not_create_plans(api, tmp_path):
     doc = ezdxf.new()
     doc.units = 4
     doc.layers.new("ME_WIRE")
@@ -151,14 +151,8 @@ def test_dense_views_warn_and_preserve_summed_quantities(api, tmp_path):
     response = api[0].post("/drawings/parse-preview", files={"file": (path.name, path.read_bytes())})
     assert response.status_code == 200
     result = response.json()
-    warning, = result["warnings"]
-    assert warning["code"] == "MULTIPLE_PLAN_VIEWS"
-    assert warning["severity"] == "warning"
-    clusters = warning["value"]["clusters"]
-    assert [cluster["bounds_drawing_units"] for cluster in clusters] == [
-        [0, 0, 3900, 3600], [4_000_000, 0, 4_003_900, 3600],
-    ]
-    assert [cluster["counted_entities"] for cluster in clusters] == [16, 16]
+    assert not result["warnings"]
+    assert result["sheets"] == []
     assert result["polylines"][0]["segment_count"] == 32
     assert result["polylines"][0]["total_length_m"] == pytest.approx(32 * hypot(0.9, 0.6), abs=0.0001)
 
@@ -196,7 +190,7 @@ def boq_row(drawing, **overrides):
 
 def test_worker_persists_warnings_visible_in_drawing_status(api, monkeypatch):
     client, api_db = api
-    drawing = drawing_row()
+    drawing = drawing_row(filename="architecture_only.dxf")
     worker_db = MagicMock()
     worker_db.get.return_value = drawing
     monkeypatch.setattr(tasks, "SyncSessionLocal", MagicMock())
@@ -209,7 +203,7 @@ def test_worker_persists_warnings_visible_in_drawing_status(api, monkeypatch):
     api_db.get.return_value = drawing
     response = client.get(f"/drawings/{drawing.id}/status")
     assert response.status_code == 200
-    assert response.json()["warnings"][0]["code"] == "UNITS_SUSPECT"
+    assert response.json()["warnings"][0]["code"] == "DOMAIN_MISMATCH"
     assert response.json()["units_confirmed"] is None
 
 
@@ -237,6 +231,45 @@ def test_confirming_units_remeasures_existing_boq(api, monkeypatch):
     assert manual.horizontal_qty == 25
     assert manual.total_qty == 30
     assert manual.market_material_price == 10
+
+
+def test_confirming_sheet_units_refreshes_deduplicated_device_counts(api, monkeypatch, tmp_path):
+    client, db = api
+    path = tmp_path / "near_repeats.dxf"
+    make_sheet_fixture(path)
+    doc = ezdxf.readfile(path)
+    for insert in doc.modelspace().query("INSERT"):
+        x, y, z = insert.dxf.insert
+        if insert.dxf.name == "WC" and 18_000 < x < 72_000:
+            insert.dxf.insert = (x + 10, y, z)
+    doc.saveas(path)
+
+    drawing = drawing_row(filename=path.name)
+    rules = {"SCOOTER": {"action": "ignore"}}
+    parsed = CadParserService().parse_dxf_file(path, drawing_id=drawing.id, block_rules=rules)
+    wc, = parsed.block_aggregates
+    pipe, = parsed.polyline_aggregates
+    assert wc.quantity_count == 9
+    drawing.parse_summary = parsed.stats
+    project = Project(id=drawing.project_id, quote_type=QuoteType.PRIVATE, province_code="79", pricing_date=date(2026, 12, 12))
+    device = ExtractedEntity(id=uuid4(), layer_name=wc.layer_name, block_name=wc.block_name, entity_type=EntityType.BLOCK,
+                             length_m=Decimal(0), quantity_count=9, geometry_meta={}, attributes={})
+    line = ExtractedEntity(id=uuid4(), layer_name=pipe.layer_name, entity_type=EntityType.POLYLINE,
+                           length_m=pipe.total_length_m, quantity_count=pipe.segment_count, geometry_meta={}, attributes={})
+    item = boq_row(drawing, extracted_entity_id=device.id, layer_name=device.layer_name, block_name=device.block_name,
+                   horizontal_qty=Decimal(9), total_qty=Decimal(9), market_material_price=Decimal(10), is_approved=True)
+    db.get.side_effect = lambda model, key, **kwargs: {Drawing: drawing, Project: project}.get(model)
+    db.scalars.side_effect = [parsed.sheets, [Mock(block_name="scooter", cad_block_rule=rules["SCOOTER"])],
+                              [device, line], [item]]
+    db.run_sync.side_effect = lambda op, **kwargs: op(None, **kwargs)
+    monkeypatch.setattr(drawings.storage_service, "download_to_file", lambda key, target: target.write_bytes(path.read_bytes()))
+    monkeypatch.setattr(drawings.storage_service, "upload_json", Mock())
+    response = client.patch(f"/drawings/{drawing.id}/units", json={"units_confirmed": 1})
+    assert response.status_code == 200, response.text
+    assert sum(row["count"] for row in item.sheet_breakdown) == 18
+    assert device.quantity_count == item.horizontal_qty == item.total_qty == 18
+    assert item.material_cost == 180
+    assert item.is_approved is False
 
 
 def test_review_flag_uses_drawing_units_and_warning_scope(api):

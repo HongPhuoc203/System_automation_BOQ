@@ -1,4 +1,6 @@
 import type {
+  CadBlockRule,
+  CadSheet,
   ApproveBoqRequest,
   BoqItemRead,
   BoqItemUpdate,
@@ -19,6 +21,26 @@ import type {
 } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
+
+export function listCadSheets(drawingId: string) {
+  return requestJson<CadSheet[]>(`/drawings/${drawingId}/sheets`);
+}
+
+export function saveCadSheets(drawingId: string, sheets: CadSheet[]) {
+  return requestJson<DrawingStatusRead>(`/drawings/${drawingId}/sheets`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sheets),
+  });
+}
+
+export function listCadBlockRules(projectId: string) {
+  return requestJson<CadBlockRule[]>(`/projects/${projectId}/cad-block-rules`);
+}
+
+export function saveCadBlockRule(projectId: string, rule: CadBlockRule) {
+  return requestJson<CadBlockRule>(`/projects/${projectId}/cad-block-rules`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rule),
+  });
+}
 
 export async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, init);

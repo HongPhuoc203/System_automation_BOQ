@@ -53,7 +53,7 @@ async def load_project(project_id: UUID, db: AsyncSession, lock: bool = False) -
 async def cad_rows(project_id: UUID, db: AsyncSession):
     result = await db.execute(
         select(BoqItem, Drawing.floor_name).join(Drawing)
-        .where(Drawing.project_id == project_id)
+        .where(Drawing.project_id == project_id, BoqItem.sheet_excluded.is_(False))
         .order_by(Drawing.floor_name, BoqItem.description, BoqItem.id)
     )
     return result.all()

@@ -97,9 +97,35 @@ export interface DrawingStatusRead {
   updated_at: string;
 }
 
+export type SheetType = "plan" | "detail" | "schematic" | "legend" | "index" | "unknown";
+
+export interface CadSheet {
+  id: string;
+  label: string;
+  caption: string;
+  bounds: [number, number, number, number];
+  type_guess: SheetType;
+  discipline_guess: string | null;
+  floor_guess: string | null;
+  workshop_guess: string | null;
+  scale_text: string | null;
+  included: boolean;
+  confirmed: boolean;
+}
+
+export interface CadBlockRule {
+  block_name: string;
+  scope: "project" | "global";
+  action: "default" | "map" | "ignore" | null;
+  item_name: string | null;
+  deduplicate: boolean;
+}
+
 export interface BoqItemRead {
   id: string;
   drawing_id: string;
+  sheet_id?: string | null;
+  sheet_breakdown?: { sheet_id: string; label: string; count?: number; saved_count?: number; length_m?: number }[] | null;
   system_category:
     | "LIGHTING"
     | "POWER_SOCKET"
