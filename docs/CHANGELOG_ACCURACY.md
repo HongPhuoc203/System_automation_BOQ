@@ -817,3 +817,80 @@ Copper quote rows: 20. BN NUOC label handles: 30.
 ```
 
 Confidence remains limited by the dev-only inputs, the BN NUOC title mismatch, provisional BG workshop ownership, and the absence of verified plan diameter attribution or a contractual waste rule. The isolated DWG trials exercised LibreDWG. ODA, held-out data, and production workloads were outside the measurement.
+
+## Phase 9 — Outline takeoff, fixture fallback and mapping gaps
+
+### Item 1 — Opt-in block outline measurement
+
+- `backend/app/services/cad_outlines.py` walks selected root INSERTs through depth three, applies the authored transforms, and measures closed narrow outlines. Width comes from the equivalent area/perimeter rectangle. Each sheet receives its clipped area divided by that width. Duplicate outlines are compared within each sheet and layer, even when carried by different selected block names.
+- `cad_parser.py`, `cad_confirmation.py`, `cad_vertical.py`, `cad_sheet_store.py`, `cad_schedule_reference.py` and `backend/app/workers/tasks.py` carry the new length through parse, persistence, review and recount. The outline estimate has a separate BOQ identity so the original INSERT counts and manual edits remain available. The estimate has no vertical drops.
+- `backend/app/db/models.py`, `backend/app/schemas/boq.py`, `backend/app/api/v1/endpoints/drawings.py` and `backend/app/core/config.py` store and audit the named choice. A project rule overrides the global rule for the same target. A block rule is more specific than a layer rule. Defaults are 1 mm duplicate tolerance, 20–3,000 mm width limits, and minimum aspect ratio 4.
+- The Sheets panel and BOQ breakdown show the choice, width bands, raw counts, retained counts and source handles. The benchmark assisted manifest enables two inspected BN DIEN definitions. Its existing 50 mm quote anchor selects that width on the established tray sheets. The application has no case-specific identifiers.
+- `backend/tests/outline_fixture.py` generates the fixture. `test_cad_outline_measure.py` covers the straight and rotated copies, duplicate outlines, the L-bend, excluded square, depth limit and a frame intersecting an outline with an outside INSERT origin.
+
+The two pre-fix tests failed with `TypeError` because `outline_rules` was absent. The added origin test reproduced the false `EMPTY_RESULT` warning. The final suite returned `66 passed, 201 warnings in 20.98s`. TypeScript returned `tsc --noEmit exit: 0`. The straight and rotated fixtures measured 4.00 m each, with zero error to the reported precision. The L-bend measured 5.00 m against its 5.00 m fixture reference. Four raw straight outlines reduced to two kept outlines. [First live comparison](../benchmarks/reports/phase9-item1-first-comparison.md)
+
+The two project rule saves produced `block_outline_rule` audit entries. Both estimate rows required review. The assisted 50 mm tray anchor moved from missing to **351.6724 m** of **1,190.14 m** quoted. **838.4676 m** remains unexplained. The broader frame census contains repeated views, so only the selected tray frames contribute to this anchor.
+
+| Width | Raw outlines | Retained | All included frames m | Tray-anchor frames m |
+| ---: | ---: | ---: | ---: | ---: |
+| 50 mm | 64 | 64 | 1,406.6896 | 351.6724 |
+| 180 mm | 20 | 20 | 18.4708 | 4.6177 |
+| 200 mm | 28 | 28 | 358.4396 | 89.6099 |
+
+The other default and assisted anchors matched Phase 8. Assisted BN DIEN moved from 0.96% to 11.69% known quote value matched, with 38 review rows instead of 36. The tray remains below tolerance. The outline rule uses measured cross-sections and retains fitting and bend estimates for review. Size labels were not used to set width or attribution. [Project audit](../benchmarks/reports/phase9-outline-audit.log)
+
+Alembic `20261216_0010` adds `cad_outline_rules` with a nullable project scope and scoped unique constraint. Upgrade SQL was generated and applied only to `mande_e2e` after verifying `20261216_0009` and the database name. The downgrade drops the rule table. Disable any applied rules and recount before downgrading to remove persisted estimates. The quantity audit history lives in the existing audit table. Local checkpoints are `2651994`, `c87b2da` and `88aeddf`.
+
+Both final Item 1 benchmark runs repeated the same anchor values after the outside-origin warning correction. [Automatic](../benchmarks/reports/summary_20261216T160138051568Z.md), [assisted](../benchmarks/reports/summary_20261216T160136395637Z.md), [all anchors before and after](../benchmarks/reports/phase9-item1-comparison.md)
+
+### Item 2 — Unclassified fixtures across plan sheets
+
+`backend/app/services/cad_parser.py` records eligible unknown-class devices per included plan in multi-plan drawings. It applies the existing floor/workshop deduplication rule and preserves the source handles from the retained placements. Explicit class mappings, block deduplication overrides, excluded layers and high-count withholding retain their existing behavior. `cad_sheet_store.py` resets approval on machine-calculated rows when the fallback breakdown changes. The BOQ table displays `chưa phân loại` and the retained count and handles per sheet. `benchmarks/report.py` uses the persisted fallback count without the sheet role filter while preserving explicit labels and floor constraints. No migration was needed.
+
+The pre-fix parser test failed because the fallback key was missing. The scorer test returned zero where one retained placement existed on another plan. The classified cases and the 101-INSERT withholding regression passed before the fix. The full suite after the change returned `67 passed, 205 warnings in 24.28s`, eight benchmark unit tests passed, and TypeScript returned `tsc --noEmit exit: 0`. Local checkpoints are `500a3b7` and `2386df0`.
+
+The automatic BN DIEN switch anchor retained 14 placements on S03, 14 on S14 and six on S15, giving **34 against 36 quoted**, up from zero in the role-filtered benchmark. S05 and S16 retain the suppressed placement evidence. Sockets stayed at **11 against 41**, with eight on S06 and three on S17. All switch and socket BOQ rows retained review status. The automatic switch error fell by **3,670,782 VND** at pooled quote prices. The other 15 automatic anchor quantities were unchanged. [Item 2 automatic benchmark](../benchmarks/reports/summary_20261216T160808910263Z.md)
+
+All 13 assisted quantities stayed the same as Item 1. Explicit project classes still put 28 placements on the switch sheets and 11 on the socket sheets. In this dev case the scoped assisted switch total is six below the broader automatic count. The phase-fallback review makes the possibility of background symbols visible, and the quantity difference itself does not validate either scope against individual quoted switch variants. [Item 2 assisted benchmark](../benchmarks/reports/summary_20261216T161015525551Z.md), [all anchors before and after](../benchmarks/reports/phase9-item2-comparison.md)
+
+### Item 3 — Read-only mapping-gap census
+
+`benchmarks/analysis/mapping_gap.py` reconciles quote lines to the automatic benchmark and lists assisted quantities as supplementary evidence. It records row ID, layer, block, measured quantity, relevant sheet and evidence strength. Equipment candidates and persisted schedule cells are presented separately. `benchmarks/test_mapping_gap.py` covers the five-state decision contract and socket inventory. The tests initially failed with `ModuleNotFoundError`, then both passed. The combined benchmark tests returned `Ran 10 tests in 0.762s` and `OK`. The full suite returned `67 passed, 205 warnings in 16.37s`. TypeScript returned `tsc --noEmit exit: 0`. The implementation reads existing benchmark artifacts and the unchanged reference workbooks. It does not update links, BOQs, or CAD thresholds. Local checkpoints are `99cf4c5` and `ca562d1`.
+
+Linkage here means a unique exact BOQ description and compatible unit, or a documented high-confidence single-line benchmark association. Grouped quantities and provisional symbol aliases alone leave a mapping gap or uncertainty. A takeoff gap has a documented scoped selector with no measured contribution. The known VND values below are reference line values, not the quantity error or a claim of recoverable savings. Candidate families are evidence for review. Exact product variants, ownership of shared geometry, and BN NUOC quote scope remain unverified.
+
+| Case | A linked, accurate | B linked, wrong | C measured family, unlinked | D scoped takeoff gap | E cannot tell |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BN NUOC, scope uncertain | 2 / 48,934,589 VND | 0 / 0 VND | 2 / 3,392,963 VND | 1 / 1,151,667 VND | 61 / 92,643,365 VND |
+| BN DIEN | 0 / 0 VND | 0 / 0 VND | 19 / 702,892,719 VND | 2 / 203,031,180 VND | 44 / 639,618,188 VND |
+| BG CN1-2F | 0 / 0 VND | 0 / 0 VND | 39 / 1,411,357,341 VND | 3 / 60,204,704 VND | 26 / 698,321,049 VND |
+
+The BN DIEN census lists all 16 raw block-and-layer groups on the two socket plans. `O8` retained eight and three positions. Two large basement families had 165 and 19 top-level INSERTs on S06 and were withheld by the high-count rule. Other S06/S17 families were suppressed by cross-sheet deduplication, filtered by layer, or excluded as a title. None of those alternatives was established as the missing 30 quoted sockets. The BG evidence identifies candidate outdoor families, 60 branch-joint positions and three panel positions. It lists the indoor schedule separately from the anonymous 14 kW candidate because the model identity is unresolved. [All quote lines, evidence and socket inventory](../benchmarks/reports/phase9_mapping_gaps.md)
+
+Both final Item 3 runs reproduced all Item 2 anchor quantities and statuses. The automatic BG run took 203.391 s and the assisted BG run took 69.910 s at the same application commit. These single-run times are elapsed observations. No timing regression was attributed to the offline diagnostic. [Item 3 automatic](../benchmarks/reports/summary_20261216T161746962568Z.md), [Item 3 assisted](../benchmarks/reports/summary_20261216T162147991712Z.md), [Item 3 before and after](../benchmarks/reports/phase9-item3-comparison.md)
+
+### Per-anchor checkpoints
+
+Each sequence is Phase 8 baseline → Item 1 → Item 2 → Item 3. The two modes use separate projects and reports. A dash is a missing measured contribution. The synthetic case runs only in automatic mode.
+
+| Case | Anchor | Quote | Automatic sequence | Assisted sequence |
+| --- | --- | ---: | --- | --- |
+| BN NUOC | WC symbols | 10 | 10 → 10 → 10 → 10 | 10 → 10 → 10 → 10 |
+| BN NUOC | Basins | 7 | 7 → 7 → 7 → 7 | 7 → 7 → 7 → 7 |
+| BN NUOC | Grab rails | 3 | 3 → 3 → 3 → 3 | 3 → 3 → 3 → 3 |
+| BN NUOC | Floor drain | 3 | — → — → — → — | — → — → — → — |
+| BN DIEN | Basement lights | 60 | — → — → — → — | — → — → — → — |
+| BN DIEN | Round downlights | 28 | 28 → 28 → 28 → 28 | 28 → 28 → 28 → 28 |
+| BN DIEN | Switches | 36 | 0 → 0 → 34 → 34 | 28 → 28 → 28 → 28 |
+| BN DIEN | Sockets | 41 | 11 → 11 → 11 → 11 | 11 → 11 → 11 → 11 |
+| BN DIEN | 50 mm tray, m | 1,190.14 | — → — → — → — | — → 351.6724 → 351.6724 → 351.6724 |
+| BG | Workshop 3 copper, m | 794 | 663.2976 → 663.2976 → 663.2976 → 663.2976 | 663.2976 → 663.2976 → 663.2976 → 663.2976 |
+| BG | Workshop 5 copper, m | 889 | 1,175.5477 → 1,175.5477 → 1,175.5477 → 1,175.5477 | 1,175.5477 → 1,175.5477 → 1,175.5477 → 1,175.5477 |
+| BG | Workshop 3 condensate, m | 576 | 586.6461 → 586.6461 → 586.6461 → 586.6461 | 586.6461 → 586.6461 → 586.6461 → 586.6461 |
+| BG | Workshop 5 condensate, m | 591 | — → — → — → — | — → — → — → — |
+| Synthetic | WC | 2 | 2 → 2 → 2 → 2 | Skipped |
+| Synthetic | Pipe, m | 20 | 18 → 18 → 18 → 18 | Skipped |
+| Synthetic | Socket | 4 | — → — → — → — | Skipped |
+
+The isolated downgrade rehearsal reached `20261216_0009` with the outline rule table absent inside the transaction. A read-only check after rollback reported `mande_e2e|on|20261216_0010|t`. The live outline decisions used the project/block API. Layer selection passed the fixture tests, and global scope and the new controls were not exercised in a live browser. The test stack was stopped with volumes and evidence intact. The primary database stayed offline. [Downgrade and rollback output](../benchmarks/reports/phase9-migration-rollback.log)
