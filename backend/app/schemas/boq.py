@@ -159,6 +159,17 @@ class CadRouteRuleEdit(BaseModel):
     confirmed_by: str = Field(min_length=1, max_length=128, pattern=r"\S")
 
 
+class CadOutlineRuleRead(BaseModel):
+    target_kind: Literal["block", "layer"]
+    name: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    scope: Literal["project", "global"] = "project"
+    enabled: bool
+
+
+class CadOutlineRuleEdit(CadOutlineRuleRead):
+    confirmed_by: str = Field(min_length=1, max_length=128, pattern=r"\S")
+
+
 class CadScheduleSelection(BaseModel):
     table_id: UUID | None = None
     row_id: str | None = Field(default=None, min_length=1, max_length=1024)

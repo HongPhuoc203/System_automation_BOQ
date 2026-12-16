@@ -9,6 +9,7 @@ from .live import get_json, wait_calculated, read_drawing
 
 KEYS = {
     "block_class": ({"block", "device_class"}, {"item_name"}),
+    "outline_measure": ({"target_kind", "name", "enabled"}, set()),
     "route_merge": ({"layer", "use_merged"}, set()),
     "schedule_link": ({"drawing", "layer", "sheet", "cell_handle", "use_schedule"}, {"block"}),
 }
@@ -35,14 +36,17 @@ def read_actions(path):
         if not required <= parameters <= required | optional or not isinstance(reason, str) or not reason.strip():
             raise ValueError(f"{path}: invalid parameters or missing reason for {kind}.")
         for field in parameters:
-            if field in {"use_merged", "use_schedule"}:
+            if field in {"use_merged", "use_schedule", "enabled"}:
                 if type(action[field]) is not bool:
                     raise ValueError(f"{path}: {field} must be boolean.")
             elif not isinstance(action[field], str) or not action[field].strip():
                 raise ValueError(f"{path}: {field} must be non-empty text.")
         if kind == "block_class" and action["device_class"] not in CLASSES:
             raise ValueError(f"{path}: invalid block device class.")
-        identity = (kind, action.get("drawing"), action.get("layer"), action.get("block", "").casefold())
+        if kind == "outline_measure" and action["target_kind"] not in {"block", "layer"}:
+            raise ValueError(f"{path}: outline target must be a block or layer.")
+        identity = (kind, action.get("drawing"), action.get("layer"), action.get("block", "").casefold(),
+                    action.get("target_kind"), action.get("name", "").casefold())
         if identity in seen or order.index(kind) < phase:
             raise ValueError(f"{path}: duplicate action target or actions out of order.")
         seen.add(identity)
@@ -82,13 +86,19 @@ def apply_actions(client, project, drawings, actions, timeout):
         for drawing in drawings:
             pending = get_json(client, "PATCH", f"/drawings/{drawing['id']}/sheets", json=[])
             wait_calculated(client, pending, timeout)
+    for action in phases["outline_measure"]:
+        pending = get_json(client, "PUT", f"/projects/{project}/cad-outline-rules",
+                           json={"target_kind": action["target_kind"], "name": action["name"], "enabled": action["enabled"],
+                                 "scope": "project", "confirmed_by": ENGINEER})
+        for status in pending:
+            wait_calculated(client, status, timeout)
     for action in phases["route_merge"]:
         pending = get_json(client, "PUT", f"/projects/{project}/cad-route-rules",
                            json={"layer_name": action["layer"], "use_merged": action["use_merged"], "confirmed_by": ENGINEER})
         for status in pending:
             wait_calculated(client, status, timeout)
 
-    if phases["block_class"] or phases["route_merge"]:
+    if phases["block_class"] or phases["route_merge"] or phases["outline_measure"]:
         drawings = [read_drawing(client, drawing) for drawing in drawings]
     by_key = {drawing["key"]: drawing for drawing in drawings}
     for action in phases["schedule_link"]:

@@ -17,11 +17,13 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
-from app.db.models import BoqItem, CadFileFormat, CadQuantityAudit, Drawing, DrawingStatus, EntityType, MappingMemory, NormCatalog, Project, QuoteType
+from app.db.models import BoqItem, CadFileFormat, CadOutlineRule, CadQuantityAudit, Drawing, DrawingStatus, EntityType, MappingMemory, NormCatalog, Project, QuoteType
 from app.db.session import get_async_db
 from app.schemas.boq import (
     DrawingStatusRead,
     CadBlockRuleEdit,
+    CadOutlineRuleEdit,
+    CadOutlineRuleRead,
     CadRouteRuleEdit,
     DrawingUnitsUpdate,
     ElevationConfigUpdate,
@@ -36,7 +38,8 @@ from app.services.cad_confirmation import parse_confirmed_drawing, update_confir
 from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
 from app.services.cad_parser import CadParserService
 from app.services.cad_schedule_reference import schedules_by_sheet
-from app.services.cad_sheet_store import effective_rules, refresh_stored_sheet_metadata, rule_query, sheet_query, sheet_region
+from app.services.cad_sheet_store import (effective_outline_rules, effective_rules, outline_rule_query, refresh_stored_sheet_metadata,
+                                          rule_query, sheet_query, sheet_region)
 from app.services.cad_sheets import scale_denominator
 from app.services.calculator import BoqCalculatorService
 from app.services.dwg_converter import convert_dwg_to_dxf
@@ -358,12 +361,13 @@ async def confirm_drawing_units(
         if (drawing.parse_summary or {}).get("sheet_takeoff"):
             stored_sheets = list(await db.scalars(sheet_query(drawing.id)))
             rules = effective_rules(await db.scalars(rule_query(project.id)))
+            outlines = effective_outline_rules(await db.scalars(outline_rule_query(project.id)))
         else:
-            stored_sheets, rules = [], {}
+            stored_sheets, rules, outlines = [], {}, {}
         parsed = await run_in_threadpool(parse_confirmed_drawing, dxf_key, payload.units_confirmed,
                                          sheets=[sheet_region(sheet) for sheet in stored_sheets], block_rules=rules,
                                          refresh_sheet_metadata=refresh_metadata,
-                                         merged_route_layers=set(project.cad_merged_route_layers or []))
+                                         merged_route_layers=set(project.cad_merged_route_layers or []), outline_rules=outlines)
     except CAD_INPUT_ERRORS as exc:
         logger.exception("Could not remeasure drawing %s", drawing_id)
         raise HTTPException(422, CAD_INPUT_ERROR_MESSAGE) from exc
@@ -486,8 +490,6 @@ async def save_cad_route_rule(project_id: UUID, payload: CadRouteRuleEdit, db: A
     if previous == payload.use_merged:
         return []
     drawings = list(await db.scalars(select(Drawing).where(Drawing.project_id == project_id).order_by(Drawing.id).with_for_update()))
-    if any(drawing.status not in {DrawingStatus.CALCULATED, DrawingStatus.FAILED} for drawing in drawings):
-        raise HTTPException(409, "Chờ các bản vẽ xử lý xong trước khi đổi quy tắc chiều dài.")
     if payload.use_merged:
         selected.add(layer)
     else:
@@ -495,6 +497,12 @@ async def save_cad_route_rule(project_id: UUID, payload: CadRouteRuleEdit, db: A
     project.cad_merged_route_layers = sorted(selected)
     db.add(CadQuantityAudit(project_id=project_id, action="route_length_rule", confirmed_by=payload.confirmed_by.strip(),
                             details={"layer": layer, "previous_use_merged": previous, "use_merged": payload.use_merged}))
+    return await recount_quantity_rules(db, drawings)
+
+
+async def recount_quantity_rules(db, drawings):
+    if any(drawing.status not in {DrawingStatus.CALCULATED, DrawingStatus.FAILED} for drawing in drawings):
+        raise HTTPException(409, "Chờ các bản vẽ xử lý xong trước khi đổi quy tắc chiều dài.")
     for drawing in drawings:
         drawing.status = DrawingStatus.PENDING
         drawing.error_message = None
@@ -504,13 +512,49 @@ async def save_cad_route_rule(project_id: UUID, payload: CadRouteRuleEdit, db: A
         try:
             drawing.celery_task_id = process_cad_drawing_task.delay(str(drawing.id)).id
         except Exception:
-            logger.exception("Could not enqueue route-rule recount for %s", drawing.id)
+            logger.exception("Could not enqueue quantity-rule recount for %s", drawing.id)
             drawing.status = DrawingStatus.FAILED
             drawing.error_message = "Không thể đưa bản vẽ vào hàng chờ. Vui lòng tính lại."
     await db.commit()
     for drawing in drawings:
         await db.refresh(drawing)
     return drawings
+
+
+@router.get("/projects/{project_id}/cad-outline-rules", response_model=list[CadOutlineRuleRead])
+async def list_cad_outline_rules(project_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    if await db.get(Project, project_id) is None:
+        raise HTTPException(404, "Không tìm thấy dự án.")
+    return [CadOutlineRuleRead(target_kind=row.target_kind, name=row.name, enabled=row.enabled,
+                               scope="project" if row.project_id else "global") for row in await db.scalars(outline_rule_query(project_id))]
+
+
+@router.put("/projects/{project_id}/cad-outline-rules", response_model=list[DrawingStatusRead])
+async def save_cad_outline_rule(project_id: UUID, payload: CadOutlineRuleEdit, db: AsyncSession = Depends(get_async_db)):
+    scope = project_id if payload.scope == "project" else None
+    query = select(Project.id).order_by(Project.id).with_for_update()
+    project_ids = list(await db.scalars(query.where(Project.id == scope) if scope else query))
+    if project_id not in project_ids:
+        raise HTTPException(404, "Không tìm thấy dự án.")
+    name = payload.name.strip().casefold()
+    rules = await db.scalars(outline_rule_query(project_id))
+    previous = next((rule.enabled for rule in rules if rule.project_id == scope and rule.target_kind == payload.target_kind
+                     and rule.name == name), None)
+    if previous is payload.enabled:
+        return []
+    # A project rule overrides the global setting for the same target.
+    overridden = select(CadOutlineRule.project_id).where(CadOutlineRule.project_id.is_not(None),
+                    CadOutlineRule.target_kind == payload.target_kind, CadOutlineRule.name == name)
+    affected = select(Drawing).where(Drawing.project_id.in_(project_ids))
+    if scope is None:
+        affected = affected.where(Drawing.project_id.not_in(overridden))
+    drawings = list(await db.scalars(affected.order_by(Drawing.id).with_for_update()))
+    stmt = insert(CadOutlineRule).values(project_id=scope, target_kind=payload.target_kind, name=name, enabled=payload.enabled)
+    await db.execute(stmt.on_conflict_do_update(constraint="uq_cad_outline_rule", set_={"enabled": payload.enabled}))
+    db.add(CadQuantityAudit(project_id=project_id, action="block_outline_rule", confirmed_by=payload.confirmed_by.strip(),
+                            details={"scope": payload.scope, "target_kind": payload.target_kind, "name": name,
+                                     "previous_enabled": previous, "enabled": payload.enabled}))
+    return await recount_quantity_rules(db, drawings)
 
 
 @router.get("/projects/{project_id}/cad-block-rules", response_model=list[CadBlockRuleEdit])

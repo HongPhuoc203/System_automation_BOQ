@@ -34,7 +34,7 @@ def associate_layers(
 
 def drawing_drop_points(entities: list[ExtractedEntity]) -> tuple[Counter[str], list[CadWarning]]:
     eligible_layers = {entity.layer_name for entity in entities
-                       if entity.entity_type == EntityType.POLYLINE and entity.system_category in VERTICAL_CATEGORIES}
+                       if entity.entity_type == EntityType.POLYLINE and entity.block_name is None and entity.system_category in VERTICAL_CATEGORIES}
     counts: Counter[str] = Counter()
     warnings: list[CadWarning] = []
     for entity in entities:

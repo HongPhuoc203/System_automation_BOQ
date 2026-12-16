@@ -346,6 +346,7 @@ class PolylineAggregate:
     nearest_text_distance_m: Optional[float] = None
     bbox_m: Optional[list[float]] = None
     sheet_breakdown: list[dict[str, Any]] = field(default_factory=list)
+    block_name: str | None = None
 
 
 @dataclass(slots=True)
@@ -401,6 +402,7 @@ class CadParserService:
         drawing_id: UUID | None = None,
         refresh_sheet_metadata: bool = False,
         merged_route_layers: set[str] | None = None,
+        outline_rules: dict[tuple[str, str], bool] | None = None,
     ) -> ParsedCadResult:
         """
         Parse a DXF file from disk, clean entities, count blocks, measure polylines
@@ -453,6 +455,8 @@ class CadParserService:
             msp, active_layers, scale_to_m, region_poly, style_fonts, filter_architectural_layers
         )
         candidates = {}
+        outline_roots = []
+        outline_choices = {(kind, name.casefold()): enabled for (kind, name), enabled in (outline_rules or {}).items()}
         raw_counts = defaultdict(int)
         for entity in msp.query("INSERT"):
             raw_layer = str(entity.dxf.layer)
@@ -470,6 +474,12 @@ class CadParserService:
                     )
                 ):
                     continue
+            if outline_choices and sheets:
+                target = ("block", name.casefold())
+                if target not in outline_choices:
+                    target = ("layer", layer.casefold())
+                if outline_choices.get(target):
+                    outline_roots.append((entity, layer, name, {"target_kind": target[0], "name": target[1]}))
             insert = entity.ocs().to_wcs(entity.dxf.insert) if sheets else entity.dxf.insert
             point = Point(float(insert.x) * scale_to_m, float(insert.y) * scale_to_m)
             if region_poly is not None and not region_poly.contains(point):
@@ -813,6 +823,29 @@ class CadParserService:
         warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
         warnings.extend(dedup_warnings)
         warnings.extend(route_warnings)
+        if outline_roots:
+            from app.services.cad_outlines import measure_outlines, source_key
+
+            outlines = measure_outlines(self, outline_roots, takeoff, flattening_raw, region_poly)
+            for (layer, name), by_sheet in sorted(outlines.items()):
+                breakdown, count, length = [], 0, 0.0
+                for row in by_sheet.values():
+                    groups = [group for _, group in sorted(row.pop("widths").items())]
+                    sheet_length = sum(group["estimated_length_m"] for group in groups)
+                    count += sum(group["retained_outline_count"] for group in groups)
+                    length += sheet_length
+                    for group in groups:
+                        group["estimated_length_m"] = round(group["estimated_length_m"], 4)
+                    breakdown.append({**row, "length_m": round(sheet_length, 4), "outline_widths": groups})
+                synthetic_block = source_key(name)
+                polyline_aggregates.append(PolylineAggregate(layer, "POLYLINE", count, Decimal(f"{length:.4f}"),
+                                                             sheet_breakdown=breakdown, block_name=synthetic_block))
+                warnings.append(CadWarning(code="BLOCK_OUTLINE_ESTIMATE", severity="warning", layer=layer, block=synthetic_block,
+                                           message=f"Chiều dài trong block {name} được ước tính từ diện tích và bề rộng đường viền.",
+                                           suggestion="Kiểm tra bề rộng và đường tim. Phụ kiện và đoạn uốn chỉ là ước tính.",
+                                           value={"source_block": name, "length_m": round(length, 4), "outline_count": count}))
+            stats["total_polyline_layers"] = len({line.layer_name for line in polyline_aggregates})
+            stats["total_polyline_length_m"] = float(sum(line.total_length_m for line in polyline_aggregates))
         schedules = read_schedules(msp, takeoff, style_fonts)
         for table in schedules:
             if table["confidence"] == "low":

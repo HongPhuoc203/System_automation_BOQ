@@ -108,6 +108,7 @@ anchors:
     blocks:
       dien 1: 1
       mang t1: 1
+    outline_width_mm: 50
     measure: horizontal
     sheets:
       caption_regex: ^mat bang thang mang

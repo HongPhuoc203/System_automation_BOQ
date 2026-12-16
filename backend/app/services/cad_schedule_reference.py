@@ -22,7 +22,8 @@ def schedule_reference(tables, table_id, row_id, column, item):
     cell = row["cells"][column] if row else None
     if not cell or "value" not in cell:
         return None
-    entity_kind = "BLOCK" if item.block_name else "POLYLINE"
+    outline = any(part.get("outline_widths") for part in item.sheet_breakdown or [])
+    entity_kind = "BLOCK" if item.block_name and not outline else "POLYLINE"
     source_unit = cell.get("unit") or ""
     value = Decimal(cell["value"])
     compatible = is_compatible_cad_unit(entity_kind, source_unit) and is_compatible_cad_unit(entity_kind, item.unit)

@@ -27,7 +27,7 @@ from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
 from app.services.cad_parser import CadParserService
 from app.services.cad_schedule_reference import check_schedule_reference, schedules_by_sheet
 from app.services.cad_sheet_store import (
-    apply_sheet_breakdown, effective_rules, refresh_stored_sheet_metadata, rule_query, sheet_query, sheet_region,
+    apply_sheet_breakdown, effective_outline_rules, effective_rules, outline_rule_query, refresh_stored_sheet_metadata, rule_query, sheet_query, sheet_region,
     unconfirmed_repeat_labels,
 )
 from app.services.cad_vertical import drawing_drop_points
@@ -82,13 +82,14 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                 parser = CadParserService()
                 stored_sheets = list(db.scalars(sheet_query(drawing.id)))
                 block_rules = effective_rules(db.scalars(rule_query(drawing.project_id)))
+                outlines = effective_outline_rules(db.scalars(outline_rule_query(drawing.project_id)))
                 project = db.get(Project, drawing.project_id)
                 refresh_metadata = not (drawing.parse_summary or {}).get("sheet_metadata_checked")
                 parsed = parser.parse_dxf_file(dxf_local, confirmed_units=drawing.units_confirmed,
                                                sheets=[sheet_region(sheet) for sheet in stored_sheets] or None,
                                                block_rules=block_rules, drawing_id=drawing.id,
                                                refresh_sheet_metadata=refresh_metadata,
-                                               merged_route_layers=set(project.cad_merged_route_layers or []))
+                                               merged_route_layers=set(project.cad_merged_route_layers or []), outline_rules=outlines)
                 schedules = schedules_by_sheet(parsed.schedules)
                 if not stored_sheets:
                     for region in parsed.sheets:
@@ -138,13 +139,15 @@ def process_cad_drawing_task(self, drawing_id: str) -> dict:
                             drawing_id=drawing.id,
                             entity_type=EntityType.POLYLINE,
                             layer_name=poly.layer_name,
-                            block_name=None,
+                            block_name=poly.block_name,
                             quantity_count=poly.segment_count,
                             length_m=poly.total_length_m,
                             nearest_text=poly.nearest_text,
                             nearest_text_distance_m=poly.nearest_text_distance_m,
                             attributes={"segment_count": poly.segment_count},
-                            geometry_meta={"bbox_m": poly.bbox_m, "sheet_breakdown": poly.sheet_breakdown},
+                            geometry_meta={"bbox_m": poly.bbox_m, "sheet_breakdown": poly.sheet_breakdown,
+                                           "mapped_item": f"Chiều dài theo đường viền block {poly.sheet_breakdown[0]['outline_source_block']}"
+                                           if poly.block_name else None},
                         )
                     )
 
@@ -268,7 +271,7 @@ def map_and_calculate_boq_task(self, drawing_id: str) -> dict:
                     quantity_count=entity.quantity_count,
                     horizontal_length_m=entity.length_m,
                     elevations=elevations,
-                    drop_points_count=drop_points[entity.layer_name] if entity.entity_type != EntityType.BLOCK else 0,
+                    drop_points_count=drop_points[entity.layer_name] if entity.block_name is None else 0,
                     layer_name=entity.layer_name,
                     nearest_text=entity.nearest_text,
                 )

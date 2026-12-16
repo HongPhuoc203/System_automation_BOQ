@@ -267,7 +267,7 @@ def test_confirming_sheet_units_refreshes_deduplicated_device_counts(api, monkey
                    horizontal_qty=Decimal(9), total_qty=Decimal(9), market_material_price=Decimal(10), is_approved=True)
     db.get.side_effect = lambda model, key, **kwargs: {Drawing: drawing, Project: project}.get(model)
     stored_sheets = [Sheet(drawing_id=drawing.id, **asdict(sheet)) for sheet in parsed.sheets]
-    db.scalars.side_effect = [stored_sheets, [Mock(block_name="scooter", cad_block_rule=rules["SCOOTER"])],
+    db.scalars.side_effect = [stored_sheets, [Mock(block_name="scooter", cad_block_rule=rules["SCOOTER"])], [],
                               [device, line], [item]]
     db.run_sync.side_effect = lambda op, **kwargs: op(None, **kwargs)
     monkeypatch.setattr(drawings.storage_service, "download_to_file", lambda key, target: target.write_bytes(path.read_bytes()))

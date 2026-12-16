@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { confirmCadSheets, listCadBlockRules, listCadRouteRules, listCadSheets, saveCadBlockRule, saveCadRouteRule, saveCadSheets } from "@/lib/api";
-import type { CadBlockRule, CadSheet, DrawingStatusRead, SheetType } from "@/lib/types";
+import { confirmCadSheets, listCadBlockRules, listCadOutlineRules, listCadRouteRules, listCadSheets, saveCadBlockRule, saveCadOutlineRule, saveCadRouteRule, saveCadSheets } from "@/lib/api";
+import type { CadBlockRule, CadOutlineRule, CadSheet, DrawingStatusRead, SheetType } from "@/lib/types";
 
 const types: Record<SheetType, string> = {
   plan: "Mặt bằng", detail: "Chi tiết", schematic: "Sơ đồ", legend: "Chú giải / thống kê",
@@ -29,6 +29,8 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
   const [mergedLayers, setMergedLayers] = useState<string[]>([]);
   const [routeLayer, setRouteLayer] = useState("");
   const [engineer, setEngineer] = useState("");
+  const [outline, setOutline] = useState<CadOutlineRule>({ target_kind: "block", name: "", scope: "project", enabled: true });
+  const [outlineRules, setOutlineRules] = useState<CadOutlineRule[]>([]);
   const routeOptions = Array.from(new Set([...mergedLayers, ...(drawing.warnings ?? [])
     .flatMap((warning) => warning.code === "OVERLAPPING_ROUTE_SEGMENTS" && warning.layer ? [warning.layer] : [])])).sort();
   const ready = loaded && !busy && (drawing.status === "CALCULATED" || drawing.status === "FAILED");
@@ -36,11 +38,12 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
   useEffect(() => {
     let active = true;
     setLoaded(false);
-    Promise.all([listCadSheets(drawing.id), listCadBlockRules(drawing.project_id), listCadRouteRules(drawing.project_id)]).then(([nextSheets, nextRules, routes]) => {
+    Promise.all([listCadSheets(drawing.id), listCadBlockRules(drawing.project_id), listCadRouteRules(drawing.project_id), listCadOutlineRules(drawing.project_id)]).then(([nextSheets, nextRules, routes, outlines]) => {
       if (!active) return;
       setSheets(nextSheets);
       setRules(nextRules);
       setMergedLayers(routes);
+      setOutlineRules(outlines);
       setDirty(false);
       setLoaded(true);
     }).catch((error: unknown) => { if (active) setMessage(String(error)); });
@@ -106,6 +109,22 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
         const updated = await saveCadRouteRule(drawing.project_id, routeLayer, !mergedLayers.includes(routeLayer), engineer.trim());
         updated.forEach(onUpdated);
         setMergedLayers(await listCadRouteRules(drawing.project_id));
+      });
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function changeOutlineRule() {
+    setBusy(true);
+    setMessage("");
+    try {
+      await trackSave(async () => {
+        const updated = await saveCadOutlineRule(drawing.project_id, outline, engineer.trim());
+        updated.filter((item) => item.project_id === drawing.project_id).forEach(onUpdated);
+        setOutlineRules(await listCadOutlineRules(drawing.project_id));
       });
     } catch (error) {
       setMessage(String(error));
@@ -211,6 +230,29 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
             {rules.map((saved) => <button key={`${saved.scope}:${saved.block_name}`} type="button" className="text-blue-700"
               onClick={() => setRule(saved)}>{saved.block_name} ({saved.scope === "global" ? "chung" : "dự án"})</button>)}
           </div>}
+        </details>
+        <details className="border-t border-slate-200 pt-2">
+          <summary className="cursor-pointer text-xs font-medium">Đo trong block</summary>
+          <p className="mt-1 text-xs">Chọn block hoặc lớp chứa block có đường viền tuyến. Phụ kiện và đoạn uốn chỉ được ước tính.</p>
+          <form className="mt-2 flex flex-wrap items-center gap-2" onSubmit={(event) => { event.preventDefault(); void changeOutlineRule(); }}>
+            <select className={input} aria-label="Đối tượng đo trong block" value={outline.target_kind}
+              onChange={(event) => setOutline({ ...outline, target_kind: event.target.value as CadOutlineRule["target_kind"] })}>
+              <option value="block">Tên block</option><option value="layer">Lớp chứa block</option>
+            </select>
+            <input className={input} aria-label="Tên block hoặc lớp cần đo" placeholder="Tên block hoặc lớp" required maxLength={255}
+              value={outline.name} onChange={(event) => setOutline({ ...outline, name: event.target.value })} />
+            <select className={input} aria-label="Phạm vi đo trong block" value={outline.scope}
+              onChange={(event) => setOutline({ ...outline, scope: event.target.value as CadOutlineRule["scope"] })}>
+              <option value="project">Dự án</option><option value="global">Toàn hệ thống</option>
+            </select>
+            <label className="flex gap-1 text-xs"><input type="checkbox" checked={outline.enabled}
+              onChange={(event) => setOutline({ ...outline, enabled: event.target.checked })} />Bật đo</label>
+            <input className={input} aria-label="Kỹ sư xác nhận đo trong block" placeholder="Kỹ sư xác nhận" required maxLength={128}
+              value={engineer} onChange={(event) => setEngineer(event.target.value)} />
+            <button className={button} disabled={!ready || dirty || !outline.name.trim() || !engineer.trim()}>Lưu và tính lại</button>
+          </form>
+          {outlineRules.map((rule) => <button key={`${rule.scope}:${rule.target_kind}:${rule.name}`} type="button" className="mr-2 text-xs text-blue-700"
+            onClick={() => setOutline(rule)}>{rule.name} ({rule.scope === "global" ? "chung" : "dự án"}, {rule.enabled ? "bật" : "tắt"})</button>)}
         </details>
         {!!routeOptions.length && (
           <details className="border-t border-slate-200 pt-2">

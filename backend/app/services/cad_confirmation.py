@@ -29,7 +29,7 @@ async def update_confirmed_quantities(
 ) -> None:
     entities = list(await db.scalars(select(ExtractedEntity).where(ExtractedEntity.drawing_id == drawing.id)))
     blocks = {(block.layer_name, block.block_name): block for block in parsed.block_aggregates}
-    lines = {(line.layer_name, None): line for line in parsed.polyline_aggregates}
+    lines = {(line.layer_name, line.block_name): line for line in parsed.polyline_aggregates}
     keys = {(entity.layer_name, entity.block_name) for entity in entities}
     if keys != blocks.keys() | lines.keys() or len(entities) != len(keys):
         raise ValueError("Đơn vị đã chọn làm thay đổi danh sách đối tượng. Cần kiểm tra bản vẽ và bóc tách lại.")
@@ -69,7 +69,7 @@ async def update_confirmed_quantities(
             system_category=item.system_category,
             quantity_count=line.segment_count if line is not None else aggregate.quantity_count,
             horizontal_length_m=line.total_length_m if line is not None else 0,
-            elevations=elevations, drop_points_count=drop_points[item.layer_name] if line is not None else 0,
+            elevations=elevations, drop_points_count=drop_points[item.layer_name] if line is not None and line.block_name is None else 0,
             layer_name=item.layer_name, nearest_text=aggregate.nearest_text,
         )
         stale_schedule = check_schedule_reference(item, parsed.schedules)

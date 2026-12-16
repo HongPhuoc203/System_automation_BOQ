@@ -28,3 +28,13 @@ actions:
     block: O8
     device_class: socket
     reason: The Phase 4A floor-one socket plan identifies this candidate family. The quote variants remain unresolved.
+  - action: outline_measure
+    target_kind: block
+    name: dien 1
+    enabled: true
+    reason: The Phase 6 basement scan identified closed narrow tray outlines inside this block. Width and coverage remain review evidence.
+  - action: outline_measure
+    target_kind: block
+    name: mang t1
+    enabled: true
+    reason: The Phase 6 floor-one scan found the tray-outline counterpart. The width-specific anchor compares only the documented 50 mm group.

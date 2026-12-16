@@ -3,7 +3,7 @@ from uuid import UUID
 
 from sqlalchemy import or_, select
 
-from app.db.models import BoqItem, MappingMemory, Sheet
+from app.db.models import BoqItem, CadOutlineRule, MappingMemory, Sheet
 from app.services.cad_sheets import SheetRegion
 
 
@@ -26,6 +26,15 @@ def effective_rules(rows):
     return rules
 
 
+def outline_rule_query(project_id):
+    return select(CadOutlineRule).where(or_(CadOutlineRule.project_id == project_id, CadOutlineRule.project_id.is_(None))).order_by(
+        CadOutlineRule.project_id.is_not(None), CadOutlineRule.target_kind, CadOutlineRule.name)
+
+
+def effective_outline_rules(rows):
+    return {(row.target_kind, row.name): row.enabled for row in rows}
+
+
 def sheet_region(row):
     return SheetRegion(**{field.name: getattr(row, field.name) for field in fields(SheetRegion)})
 
@@ -35,7 +44,9 @@ def apply_sheet_breakdown(item: BoqItem, breakdown):
     previous = [entry["dedup_decisions"] for entry in item.sheet_breakdown or [] if entry.get("dedup_decisions")]
     use_merged = any(entry.get("length_rule") == "merged" for entry in breakdown)
     used_merged = any(entry.get("length_rule") == "merged" for entry in item.sheet_breakdown or [])
-    if item.is_approved and (choices != previous or use_merged != used_merged) and not item.has_manual_quantity:
+    outline = [entry for entry in breakdown if entry.get("outline_widths")]
+    prior_outline = [entry for entry in item.sheet_breakdown or [] if entry.get("outline_widths")]
+    if item.is_approved and (choices != previous or use_merged != used_merged or outline != prior_outline) and not item.has_manual_quantity:
         item.is_approved = False
         item.approved_by = None
         item.approved_at = None

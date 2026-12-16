@@ -1,5 +1,6 @@
 import type {
   CadBlockRule,
+  CadOutlineRule,
   CadSchedule,
   CadScheduleSelection,
   CadSheet,
@@ -47,6 +48,16 @@ export function listCadBlockRules(projectId: string) {
 
 export function listCadRouteRules(projectId: string) {
   return requestJson<string[]>(`/projects/${projectId}/cad-route-rules`);
+}
+
+export function listCadOutlineRules(projectId: string) {
+  return requestJson<CadOutlineRule[]>(`/projects/${projectId}/cad-outline-rules`);
+}
+
+export function saveCadOutlineRule(projectId: string, rule: CadOutlineRule, engineer: string) {
+  return requestJson<DrawingStatusRead[]>(`/projects/${projectId}/cad-outline-rules`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...rule, confirmed_by: engineer }),
+  });
 }
 
 export function saveCadRouteRule(projectId: string, layer: string, useMerged: boolean, engineer: string) {

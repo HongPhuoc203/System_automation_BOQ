@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     CAD_VERTICAL_ASSOCIATION_TOLERANCE_M: float = Field(default=0.15, gt=0, allow_inf_nan=False)
     CAD_SHEET_DEDUP_TOLERANCE_M: float = Field(default=0.02, gt=0, allow_inf_nan=False)
     CAD_ROUTE_OVERLAP_TOLERANCE_M: float = Field(default=0.001, gt=0, allow_inf_nan=False)
+    CAD_OUTLINE_DUPLICATE_TOLERANCE_M: float = Field(default=0.001, gt=0, allow_inf_nan=False)
+    CAD_OUTLINE_MIN_WIDTH_M: float = Field(default=0.02, gt=0, allow_inf_nan=False)
+    CAD_OUTLINE_MAX_WIDTH_M: float = Field(default=3.0, gt=0, allow_inf_nan=False)
+    CAD_OUTLINE_MIN_ASPECT_RATIO: float = Field(default=4, gt=1, allow_inf_nan=False)
     CAD_SCHEDULE_DIFFERENCE_PCT: Decimal = Field(default=Decimal("10"), gt=0, allow_inf_nan=False)
 
     # Estimation Defaults (VN - TT 38/2026/TT-BXD)

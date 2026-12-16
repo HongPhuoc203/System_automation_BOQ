@@ -231,7 +231,7 @@ export function BoqTable({
                         <span className="font-mono text-[11px] text-slate-500">{item.layer_name}</span>
                         {item.block_name && (
                           <span className="font-mono text-[11px] font-semibold text-slate-700">
-                            · {item.block_name}
+                            · {item.sheet_breakdown?.find((sheet) => sheet.outline_source_block)?.outline_source_block ?? item.block_name}
                           </span>
                         )}
                       </div>
@@ -242,6 +242,15 @@ export function BoqTable({
                             <li key={sheet.sheet_id}>
                               {sheet.label} · {formatQty(sheet.length_m ?? sheet.count ?? 0)} {sheet.length_m != null ? "m" : item.unit}
                               {!!sheet.saved_count && ` · gộp ${sheet.saved_count} vị trí trùng`}
+                              {sheet.outline_widths?.map((width) => (
+                                <details key={width.width_mm}>
+                                  <summary>{width.width_mm} mm · ước tính {formatQty(width.estimated_length_m)} m · {width.retained_outline_count}/{width.raw_outline_count} đường viền</summary>
+                                  {width.sources.map((source, index) => <div key={`${source.path}:${index}`}>
+                                    {source.path} · độ sâu {source.depth} · {source.width_mm} mm · {formatQty(source.estimated_length_m)} m
+                                    {source.duplicate_of && ` · trùng ${source.duplicate_of}`}
+                                  </div>)}
+                                </details>
+                              ))}
                               {sheet.raw_length_m != null && (
                                 <div>Gốc {formatQty(sheet.raw_length_m)} m · Gộp {formatQty(sheet.merged_length_m ?? 0)} m ·
                                   Trùng {formatQty(sheet.overlapped_length_m ?? 0)} m · Dùng {sheet.length_rule === "merged" ? "gộp" : "gốc"}</div>

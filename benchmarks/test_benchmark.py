@@ -11,10 +11,22 @@ from benchmarks.run import CASES, read_case, register_heldout
 
 
 class BenchmarkTests(TestCase):
+    def test_outline_width_selector_counts_only_the_declared_width(self):
+        sheet = {"id": "sheet", "label": "S01", "caption": "Plan", "floor_guess": "1",
+                 "discipline_guess": None, "included": True, "confirmed": True}
+        row = {"id": "estimate", "layer_name": "L", "block_name": ":outline:key", "unit": "m", "total_qty": "90",
+               "sheet_breakdown": [{"sheet_id": "sheet", "length_m": 90, "outline_source_block": "Family", "outline_widths": [
+                   {"width_mm": 50, "retained_outline_count": 3, "estimated_length_m": 30},
+                   {"width_mm": 200, "retained_outline_count": 1, "estimated_length_m": 60},
+               ]}]}
+        value, _, _ = quantities([{"key": "test", "sheets": [sheet], "rows": [row]}],
+                                 {"unit": "m", "blocks": {"Family": 1}, "outline_width_mm": 50})
+        self.assertEqual(value, 30)
+
     def test_assisted_manifest_requires_reasons_and_exact_action_targets(self):
         manifest = read_actions(CASES / "bn_dien" / "assisted.yaml")
         self.assertTrue(manifest["actions"])
-        self.assertTrue(all(action["action"] == "block_class" for action in manifest["actions"]))
+        self.assertEqual({action["action"] for action in manifest["actions"]}, {"block_class", "outline_measure"})
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "assisted.yaml"
             path.write_text("actions: [{action: route_merge, layer: ROUTE, use_merged: true}]", encoding="utf-8")

@@ -35,7 +35,9 @@ def quantities(drawings, selector):
     filters = selector.get("sheets", {})
     selected_blocks = {name.casefold(): Decimal(str(weight)) for name, weight in selector.get("blocks", {}).items()}
     selected_layer = selector.get("layer")
+    outline_width = selector.get("outline_width_mm")
     unit = unit_kind(selector["unit"])
+    sheet_quantities = bool(filters) or outline_width is not None
     sheet_matches = []
     used_rows = set()
     total = ZERO
@@ -44,12 +46,13 @@ def quantities(drawings, selector):
             continue
         by_sheet = {sheet["id"]: sheet for sheet in drawing["sheets"]}
         for row in drawing["rows"]:
-            block = (row["block_name"] or "").casefold()
+            parts = row.get("sheet_breakdown") or []
+            original = next((part["outline_source_block"] for part in parts if part.get("outline_source_block")), None)
+            block = (original or row["block_name"] or "").casefold()
             if unit_kind(row["unit"]) != unit or (selected_blocks and block not in selected_blocks):
                 continue
             if selected_layer and text(row["layer_name"]).casefold() != text(selected_layer).casefold():
                 continue
-            parts = row.get("sheet_breakdown") or []
             weight = selected_blocks.get(block, Decimal(1))
             tokens = set()
             for part in parts:
@@ -65,10 +68,15 @@ def quantities(drawings, selector):
                 if filters.get("caption_regex") and not re.search(filters["caption_regex"], folded(sheet["caption"])):
                     continue
                 raw = part.get("length_m" if unit == "m" else "count")
+                if outline_width is not None:
+                    group = next((group for group in part.get("outline_widths", []) if group["width_mm"] == outline_width), None)
+                    if group is None or not group["retained_outline_count"]:
+                        continue
+                    raw = group["estimated_length_m"]
                 if raw is None:
                     raise ValueError(f"BOQ row {row['id']} is missing the quantity for sheet {sheet['label']}.")
                 value = Decimal(str(raw)) * weight
-                if filters:
+                if sheet_quantities:
                     total += value
                 tokens.add((row["id"], sheet["id"]))
                 sheet_matches.append({
@@ -76,9 +84,9 @@ def quantities(drawings, selector):
                     "caption": sheet["caption"], "floor": sheet["floor_guess"], "discipline": sheet["discipline_guess"],
                     "confirmed": sheet["confirmed"], "quantity": value,
                 })
-            if filters and not tokens:
+            if sheet_quantities and not tokens:
                 continue
-            if not filters:
+            if not sheet_quantities:
                 total += Decimal(row["horizontal_qty"] if selector.get("measure") == "horizontal" else row["total_qty"]) * weight
             used_rows.update(tokens or {(row["id"], None)})
     return (total.quantize(PRECISION, rounding=ROUND_HALF_UP) if used_rows else None), sheet_matches, used_rows
@@ -171,7 +179,7 @@ def markdown(result):
                   f"({fmt(assist['error_reduction_per_decision_vnd'], 0)} VND per decision).", ""]
         if assist.get("note"):
             lines.extend([assist["note"], ""])
-        lines.extend(f"- `{action['action']}` {action.get('block') or action.get('layer')} · {action['reason']}"
+        lines.extend(f"- `{action['action']}` {action.get('block') or action.get('layer') or action.get('name')} · {action['reason']}"
                      for action in assist["actions"])
         lines.append("")
     if result["rerun_after_code_change"]:

@@ -125,6 +125,13 @@ export interface CadBlockRule {
   deduplicate: boolean;
 }
 
+export interface CadOutlineRule {
+  target_kind: "block" | "layer";
+  name: string;
+  scope: "project" | "global";
+  enabled: boolean;
+}
+
 export interface CadScheduleCell {
   text: string;
   handle: string | null;
@@ -180,7 +187,10 @@ export interface BoqItemRead {
   sheet_id?: string | null;
   schedule_comparison?: CadScheduleComparison | null;
   sheet_breakdown?: { sheet_id: string; label: string; count?: number; saved_count?: number; length_m?: number;
-    raw_length_m?: number; merged_length_m?: number; overlapped_length_m?: number; length_rule?: "raw" | "merged";
+    raw_length_m?: number; merged_length_m?: number; overlapped_length_m?: number; length_rule?: "raw" | "merged" | "block_outline_area_width";
+    outline_source_block?: string;
+    outline_widths?: { width_mm: number; raw_outline_count: number; retained_outline_count: number; estimated_length_m: number;
+      sources: { path: string; depth: number; width_mm: number; estimated_length_m: number; retained: boolean; duplicate_of?: string }[] }[];
     dedup_decisions?: { source_handle: string; winner_handle: string; winner_sheet: string;
       device_class: string | null; rule: string; retained: boolean }[] }[] | null;
   system_category:

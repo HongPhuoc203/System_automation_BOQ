@@ -566,6 +566,18 @@ class CadQuantityAudit(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class CadOutlineRule(Base):
+    __tablename__ = "cad_outline_rules"
+    __table_args__ = (UniqueConstraint("project_id", "target_kind", "name", name="uq_cad_outline_rule",
+                                       postgresql_nulls_not_distinct=True),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"))
+    target_kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
 # 7. MappingMemory (Bộ nhớ ghép mã đã duyệt - ưu tiên tra trước khi gọi LLM)
 # ==============================================================================
 class MappingMemory(TimestampMixin, Base):
