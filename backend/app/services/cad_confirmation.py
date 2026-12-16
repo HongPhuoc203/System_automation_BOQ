@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.models import BoqItem, Drawing, EntityType, ExtractedEntity, Project
 from app.services.cad_parser import CadParserService, ParsedCadResult
+from app.services.cad_schedule_reference import check_schedule_reference
 from app.services.cad_sheet_store import apply_sheet_breakdown
 from app.services.cad_vertical import drawing_drop_points
 from app.services.cad_warnings import warning_applies
@@ -71,7 +72,8 @@ async def update_confirmed_quantities(
             elevations=elevations, drop_points_count=drop_points[item.layer_name] if line is not None else 0,
             layer_name=item.layer_name, nearest_text=aggregate.nearest_text,
         )
-        if (item.horizontal_qty, item.vertical_qty) != (quantities.horizontal_qty, quantities.vertical_qty):
+        stale_schedule = check_schedule_reference(item, parsed.schedules)
+        if stale_schedule or (item.horizontal_qty, item.vertical_qty) != (quantities.horizontal_qty, quantities.vertical_qty):
             await db.run_sync(BoqCalculatorService.refresh_boq_quantities, item=item, project=project, quantities=quantities)
             item.is_approved = False
         if any(warning_applies(warning, item.layer_name, item.block_name) for warning in parsed.warnings):

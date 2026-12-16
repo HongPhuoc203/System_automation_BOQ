@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from math import hypot
@@ -11,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.v1.endpoints import boq, drawings
-from app.db.models import BoqItem, Drawing, EntityType, ExtractedEntity, NormCatalog, Project, QuoteType
+from app.db.models import BoqItem, Drawing, EntityType, ExtractedEntity, NormCatalog, Project, QuoteType, Sheet
 from app.db.session import get_async_db
 from app.services.cad_parser import CadParserService
 from app.services.dwg_converter import DwgConversionError
@@ -265,7 +266,8 @@ def test_confirming_sheet_units_refreshes_deduplicated_device_counts(api, monkey
     item = boq_row(drawing, extracted_entity_id=device.id, layer_name=device.layer_name, block_name=device.block_name,
                    horizontal_qty=Decimal(9), total_qty=Decimal(9), market_material_price=Decimal(10), is_approved=True)
     db.get.side_effect = lambda model, key, **kwargs: {Drawing: drawing, Project: project}.get(model)
-    db.scalars.side_effect = [parsed.sheets, [Mock(block_name="scooter", cad_block_rule=rules["SCOOTER"])],
+    stored_sheets = [Sheet(drawing_id=drawing.id, **asdict(sheet)) for sheet in parsed.sheets]
+    db.scalars.side_effect = [stored_sheets, [Mock(block_name="scooter", cad_block_rule=rules["SCOOTER"])],
                               [device, line], [item]]
     db.run_sync.side_effect = lambda op, **kwargs: op(None, **kwargs)
     monkeypatch.setattr(drawings.storage_service, "download_to_file", lambda key, target: target.write_bytes(path.read_bytes()))

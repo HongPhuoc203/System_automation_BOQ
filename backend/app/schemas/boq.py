@@ -159,6 +159,21 @@ class CadRouteRuleEdit(BaseModel):
     confirmed_by: str = Field(min_length=1, max_length=128, pattern=r"\S")
 
 
+class CadScheduleSelection(BaseModel):
+    table_id: UUID | None = None
+    row_id: str | None = Field(default=None, min_length=1, max_length=1024)
+    column: int | None = Field(default=None, ge=0)
+    use_schedule: bool = False
+    confirmed_by: str = Field(min_length=1, max_length=128, pattern=r"\S")
+
+    @model_validator(mode="after")
+    def check_selector(self):
+        selection = (self.table_id, self.row_id, self.column)
+        if any(value is None for value in selection) and (self.use_schedule or any(value is not None for value in selection)):
+            raise ValueError("Chọn đủ bảng, dòng và cột hoặc bỏ liên kết.")
+        return self
+
+
 class BoqItemRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -166,6 +181,7 @@ class BoqItemRead(BaseModel):
     drawing_id: UUID
     sheet_id: UUID | None = None
     sheet_breakdown: list[dict[str, Any]] | None = None
+    schedule_comparison: dict[str, Any] | None = None
     system_category: str
     layer_name: str
     block_name: Optional[str]

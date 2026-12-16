@@ -125,10 +125,60 @@ export interface CadBlockRule {
   deduplicate: boolean;
 }
 
+export interface CadScheduleCell {
+  text: string;
+  handle: string | null;
+  source_key: string;
+  position_m: [number, number];
+  value?: string;
+  unit?: string | null;
+}
+
+export interface CadSchedule {
+  id: string;
+  sheet_id: string;
+  sheet: string;
+  title: string | null;
+  title_handle: string | null;
+  header: CadScheduleCell[];
+  numeric_columns: number[];
+  rows: { id: string; cells: (CadScheduleCell | null)[] }[];
+  raw_cells: CadScheduleCell[];
+  confidence: "high" | "low";
+}
+
+export interface CadScheduleSelection {
+  table_id?: string;
+  row_id?: string;
+  column?: number;
+  use_schedule?: boolean;
+  confirmed_by: string;
+}
+
+export interface CadScheduleComparison {
+  table_id: string;
+  row_id: string;
+  column: number;
+  sheet: string;
+  title: string | null;
+  handle: string | null;
+  plan_value: string;
+  value: string;
+  source_value: string;
+  unit: string;
+  difference: string | null;
+  difference_pct: string | null;
+  threshold_pct: string;
+  exceeds_threshold: boolean;
+  applied: boolean;
+  stale: boolean;
+}
+
 export interface BoqItemRead {
   id: string;
   drawing_id: string;
   sheet_id?: string | null;
+  schedule_comparison?: CadScheduleComparison | null;
   sheet_breakdown?: { sheet_id: string; label: string; count?: number; saved_count?: number; length_m?: number;
     raw_length_m?: number; merged_length_m?: number; overlapped_length_m?: number; length_rule?: "raw" | "merged";
     dedup_decisions?: { source_handle: string; winner_handle: string; winner_sheet: string;

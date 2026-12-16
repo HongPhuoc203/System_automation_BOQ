@@ -88,6 +88,8 @@ class Caption:
     point: tuple
     height: float
     layer: str
+    source_key: str | None = None
+    handle: str | None = None
 
 
 @dataclass
@@ -102,7 +104,7 @@ class Region:
         return Polygon(self.corners) if self.corners else box(*self.bounds)
 
 
-def text_labels(entity, matrix, fonts, inherited="0", stack=()):
+def text_labels(entity, matrix, fonts, inherited="0", stack=(), source_path=()):
     kind = entity.dxftype()
     layer = layer_name(entity)
     layer = inherited if layer == "0" else layer
@@ -127,17 +129,20 @@ def text_labels(entity, matrix, fonts, inherited="0", stack=()):
             points = position.x, position.y
             visual_height = matrix.transform_direction(Vec3(0, height, 0)).magnitude
             if all(map(math.isfinite, points)):
-                yield Caption(value, points, visual_height, layer)
+                handle = entity.dxf.handle
+                yield Caption(value, points, visual_height, layer, "/".join((*source_path, str(handle))), handle)
     elif kind == "INSERT":
         name = entity.dxf.name
         block = entity.block()
         if name in stack:
             return
         references = entity.multi_insert() if entity.mcount > 1 else (entity,)
-        for insert in references:
+        for offset, insert in enumerate(references):
+            instance = str(entity.dxf.handle) if entity.mcount <= 1 else f"{entity.dxf.handle}:{offset}"
+            descendants = (*source_path, instance)
             attached = {attrib.dxf.tag.casefold() for attrib in insert.attribs}
             for attrib in insert.attribs:
-                yield from text_labels(attrib, matrix, fonts, layer, stack)
+                yield from text_labels(attrib, matrix, fonts, layer, stack, descendants)
             if block is None:
                 continue
             transform = insert.matrix44() @ matrix
@@ -147,7 +152,7 @@ def text_labels(entity, matrix, fonts, inherited="0", stack=()):
                 ):
                     continue
                 if child.dxftype() in TEXT | {"INSERT"}:
-                    yield from text_labels(child, transform, fonts, layer, (*stack, name))
+                    yield from text_labels(child, transform, fonts, layer, (*stack, name), descendants)
 
 
 def rectangle(entity):
@@ -428,11 +433,11 @@ class SheetTakeoff:
         self.matches = defaultdict(list)
         self.repetitions = defaultdict(Counter)
 
-    def sheet_at(self, point):
+    def sheet_at(self, point, included_only=True):
         candidates = self.tree.query(point, predicate="intersects")
         if len(candidates):
             sheet = self.ordered[min(candidates)]
-            return sheet if sheet.included else None
+            return sheet if sheet.included or not included_only else None
         return None
 
     def route_parts(self, line):

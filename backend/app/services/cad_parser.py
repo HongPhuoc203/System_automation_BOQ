@@ -359,6 +359,7 @@ class ParsedCadResult:
     stats: dict[str, Any]
     warnings: list[CadWarning] = field(default_factory=list)
     sheets: list[SheetRegion] = field(default_factory=list)
+    schedules: list[dict[str, Any]] = field(default_factory=list)
 
 
 class CadParserService:
@@ -407,6 +408,7 @@ class CadParserService:
         lightweight 2D JSON for frontend rendering.
         """
         from app.services.cad_sheets import SheetTakeoff, caption_scale, detect_sheets, fold, is_title_insert, scale_denominator
+        from app.services.cad_schedules import read_schedules
 
         path = Path(file_path)
         if not path.exists():
@@ -811,6 +813,13 @@ class CadParserService:
         warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
         warnings.extend(dedup_warnings)
         warnings.extend(route_warnings)
+        schedules = read_schedules(msp, takeoff, style_fonts)
+        for table in schedules:
+            if table["confidence"] == "low":
+                warnings.append(CadWarning(code="CAD_SCHEDULE_UNCERTAIN", severity="warning",
+                                           message=f"Bảng thống kê trên tờ {table['sheet']} chưa đọc chắc chắn.",
+                                           suggestion="Xem các ô gốc và kiểm tra bảng trong bản vẽ.",
+                                           value={"sheet": table["sheet"], "table_id": table["id"]}))
         if not sheets:
             warnings.append(CadWarning(code="NO_SHEETS_DETECTED", severity="warning",
                                        message="Không tìm thấy khung tờ. Đã tính toàn bản vẽ, chưa gộp thiết bị trùng giữa các tờ.",
@@ -835,6 +844,7 @@ class CadParserService:
             stats=stats,
             warnings=warnings,
             sheets=sheets,
+            schedules=schedules,
         )
 
     @staticmethod

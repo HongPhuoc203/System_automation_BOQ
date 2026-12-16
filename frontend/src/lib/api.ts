@@ -1,5 +1,7 @@
 import type {
   CadBlockRule,
+  CadSchedule,
+  CadScheduleSelection,
   CadSheet,
   ApproveBoqRequest,
   BoqItemRead,
@@ -49,8 +51,18 @@ export function listCadRouteRules(projectId: string) {
 
 export function saveCadRouteRule(projectId: string, layer: string, useMerged: boolean, engineer: string) {
   return requestJson<DrawingStatusRead[]>(`/projects/${projectId}/cad-route-rules`, {
-    method: "PUT",
+    method: "PUT", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ layer_name: layer, use_merged: useMerged, confirmed_by: engineer }),
+  });
+}
+
+export function listCadSchedules(drawingId: string) {
+  return requestJson<CadSchedule[]>(`/drawings/${drawingId}/cad-schedules`);
+}
+
+export function saveCadScheduleSelection(boqItemId: string, choice: CadScheduleSelection) {
+  return requestJson<BoqItemRead>(`/boq/${boqItemId}/cad-schedule`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(choice),
   });
 }
 

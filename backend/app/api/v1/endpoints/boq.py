@@ -14,7 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import (
     BoqItem,
     CadExportOverride,
+    CadQuantityAudit,
     Drawing,
+    DrawingStatus,
     ExtractedEntity,
     HistoricalQuoteItem,
     MappingMemory,
@@ -24,10 +26,11 @@ from app.db.models import (
     QuoteType,
 )
 from app.db.session import get_async_db
-from app.schemas.boq import ApproveBoqRequest, BoqItemRead, BoqItemUpdate, CommercialQuoteOptions
+from app.schemas.boq import ApproveBoqRequest, BoqItemRead, BoqItemUpdate, CadScheduleSelection, CommercialQuoteOptions
+from app.services.cad_schedule_reference import schedule_comparison, schedule_reference, schedule_review_reason
 from app.services.cad_sheet_store import sheet_query, unconfirmed_repeat_labels
 from app.services.cad_warnings import warning_applies
-from app.services.calculator import BoqCalculatorService
+from app.services.calculator import BoqCalculatorService, QuantityCalcResult
 from app.services.excel_exporter import excel_exporter_service
 from app.services.units import cad_quantity_unit, is_compatible_cad_unit, norm_quantity_divisor
 from app.services.work_list import project_quote_rows, row_role
@@ -69,6 +72,8 @@ def boq_with_cad_review(item: BoqItem, drawing: Drawing | None, sheets=()) -> Bo
     output = BoqItemRead.model_validate(item)
     if drawing is None:
         return output
+    comparison = schedule_comparison(item)
+    output = output.model_copy(update={"schedule_comparison": comparison}) if comparison else output
     reasons = []
     unconfirmed = unconfirmed_repeat_labels(item, drawing, sheets)
     if drawing.units_confirmed is None:
@@ -81,6 +86,8 @@ def boq_with_cad_review(item: BoqItem, drawing: Drawing | None, sheets=()) -> Bo
     if not item.is_approved:
         reasons.extend(dict.fromkeys(warning["message"] for warning in drawing.warnings or []
                                      if warning_applies(warning, item.layer_name, item.block_name)))
+        if reason := schedule_review_reason(comparison):
+            reasons.append(reason)
     return output.model_copy(update={"cad_review_required": bool(reasons), "cad_review_reasons": reasons})
 
 
@@ -97,6 +104,41 @@ async def get_drawing_boq(drawing_id: UUID, db: AsyncSession = Depends(get_async
     )
     sheets = await load_review_sheets(db, drawing)
     return [boq_with_cad_review(item, drawing, sheets) for item in result.scalars().all()]
+
+
+@router.put("/boq/{boq_item_id}/cad-schedule", response_model=BoqItemRead)
+async def select_cad_schedule(boq_item_id: UUID, payload: CadScheduleSelection, db: AsyncSession = Depends(get_async_db)):
+    item, project = await get_boq_item_for_update(db, boq_item_id)
+    drawing = await db.get(Drawing, item.drawing_id, with_for_update=True)
+    if drawing.status != DrawingStatus.CALCULATED or item.sheet_excluded:
+        raise HTTPException(409, "Chờ bản vẽ tính xong và chọn dòng BOQ đang bốc tách.")
+    sheets = list(await db.scalars(sheet_query(drawing.id)))
+    previous = item.cad_schedule_reference
+    plan_formula = (previous or {}).get("plan_formula") or item.calculation_formula or "Khối lượng mặt bằng"
+    reference = None
+    if payload.table_id is not None:
+        reference = schedule_reference([table for sheet in sheets for table in sheet.schedules], str(payload.table_id),
+                                       payload.row_id, payload.column, item)
+        if reference is None:
+            raise HTTPException(422, "Ô đã chọn không có số liệu chắc chắn trong bản vẽ này.")
+        if payload.use_schedule and (not reference["compatible"] or item.has_manual_quantity):
+            raise HTTPException(409, "Chỉ dùng ô có đơn vị phù hợp và dòng BOQ chưa chỉnh tay khối lượng.")
+        reference.update(use_schedule=payload.use_schedule, plan_formula=plan_formula)
+    if reference == previous:
+        return boq_with_cad_review(item, drawing, sheets)
+
+    item.cad_schedule_reference = reference
+    previous_applied = bool((previous or {}).get("use_schedule"))
+    if payload.use_schedule or previous_applied:
+        quantities = QuantityCalcResult(item.horizontal_qty, item.vertical_qty, item.horizontal_qty + item.vertical_qty, plan_formula)
+        await db.run_sync(BoqCalculatorService.refresh_boq_quantities, item=item, project=project, quantities=quantities)
+    if payload.use_schedule or previous_applied or schedule_review_reason(schedule_comparison(item)):
+        item.is_approved, item.approved_by, item.approved_at = False, None, None
+    db.add(CadQuantityAudit(project_id=project.id, action="schedule_reference", confirmed_by=payload.confirmed_by.strip(),
+                            details={"drawing_id": str(drawing.id), "boq_id": str(item.id), "previous": previous, "selection": reference}))
+    await db.commit()
+    await db.refresh(item)
+    return boq_with_cad_review(item, drawing, sheets)
 
 
 @router.post("/boq/{boq_item_id}/approve", response_model=BoqItemRead)

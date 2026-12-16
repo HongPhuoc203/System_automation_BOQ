@@ -1,3 +1,4 @@
+from decimal import Decimal
 from functools import lru_cache
 from typing import List
 
@@ -55,6 +56,7 @@ class Settings(BaseSettings):
     CAD_VERTICAL_ASSOCIATION_TOLERANCE_M: float = Field(default=0.15, gt=0, allow_inf_nan=False)
     CAD_SHEET_DEDUP_TOLERANCE_M: float = Field(default=0.02, gt=0, allow_inf_nan=False)
     CAD_ROUTE_OVERLAP_TOLERANCE_M: float = Field(default=0.001, gt=0, allow_inf_nan=False)
+    CAD_SCHEDULE_DIFFERENCE_PCT: Decimal = Field(default=Decimal("10"), gt=0, allow_inf_nan=False)
 
     # Estimation Defaults (VN - TT 38/2026/TT-BXD)
     DEFAULT_PROVINCE_CODE: str = "79"

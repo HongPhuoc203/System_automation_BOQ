@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BoqTable } from "@/components/BoqTable";
 import { CadCanvasViewer } from "@/components/CadCanvasViewer";
 import { CadSheetsPanel } from "@/components/CadSheetsPanel";
+import { CadSchedulesPanel } from "@/components/CadSchedulesPanel";
 import { DrawingCadReview } from "@/components/CadWarningsPanel";
 import { DrawingSidebar } from "@/components/DrawingSidebar";
 import { KbDrawer } from "@/components/KbDrawer";
@@ -642,6 +643,8 @@ export default function HomePage() {
           if (updated.parse_summary?.sheet_recount_pending) startingRecounts.current.set(updated.id, updated.project_id);
           setDrawings((previous) => previous.map((drawing) => drawing.id === updated.id ? updated : drawing));
         }} />
+      <CadSchedulesPanel key={activeDrawing.id} drawing={activeDrawing} selected={selectedBoqItem} trackSave={trackSheetSave}
+        onSaved={(updated) => setBoqItems((previous) => previous.map((item) => item.id === updated.id ? updated : item))} />
     </>
   );
   const drawingScale = Number(activeDrawing?.unit_scale_to_m ?? 1);

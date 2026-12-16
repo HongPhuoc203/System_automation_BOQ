@@ -35,6 +35,7 @@ from app.schemas.boq import (
 from app.services.cad_confirmation import parse_confirmed_drawing, update_confirmed_quantities
 from app.services.cad_input import CAD_INPUT_ERRORS, CAD_INPUT_ERROR_MESSAGE
 from app.services.cad_parser import CadParserService
+from app.services.cad_schedule_reference import schedules_by_sheet
 from app.services.cad_sheet_store import effective_rules, refresh_stored_sheet_metadata, rule_query, sheet_query, sheet_region
 from app.services.cad_sheets import scale_denominator
 from app.services.calculator import BoqCalculatorService
@@ -372,6 +373,9 @@ async def confirm_drawing_units(
         raise HTTPException(409, str(exc)) from exc
     if refresh_metadata:
         refresh_stored_sheet_metadata(stored_sheets, parsed.sheets)
+    schedules = schedules_by_sheet(parsed.schedules)
+    for sheet in stored_sheets:
+        sheet.schedules = schedules[str(sheet.id)]
 
     render_key = f"drawings/{drawing.id}/render-units-{payload.units_confirmed}.json"
     await run_in_threadpool(storage_service.upload_json, render_key, parsed.render_json)
@@ -384,6 +388,13 @@ async def confirm_drawing_units(
     await db.commit()
     await db.refresh(drawing)
     return drawing
+
+
+@router.get("/drawings/{drawing_id}/cad-schedules", response_model=list[dict])
+async def list_cad_schedules(drawing_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    if await db.get(Drawing, drawing_id) is None:
+        raise HTTPException(404, "Không tìm thấy bản vẽ.")
+    return [table for sheet in await db.scalars(sheet_query(drawing_id)) for table in sheet.schedules]
 
 
 @router.get("/drawings/{drawing_id}/sheets", response_model=list[SheetRead])

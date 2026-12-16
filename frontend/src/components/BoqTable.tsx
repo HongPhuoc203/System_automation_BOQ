@@ -263,6 +263,18 @@ export function BoqTable({
                           ))}
                         </ul>
                       )}
+                      {item.schedule_comparison && (
+                        <div className={`mt-1 text-[11px] ${item.schedule_comparison.exceeds_threshold || item.schedule_comparison.stale ? "text-amber-800" : "text-slate-600"}`}>
+                          {item.schedule_comparison.sheet} · Bảng {item.schedule_comparison.source_value} {item.schedule_comparison.unit}
+                          {item.schedule_comparison.handle && ` (${item.schedule_comparison.handle})`}
+                          {` · Mặt bằng ${formatQty(item.schedule_comparison.plan_value)} ${item.unit}`}
+                          {item.schedule_comparison.difference != null && ` · Chênh ${formatQty(item.schedule_comparison.difference)} ${item.unit}`}
+                          {item.schedule_comparison.difference_pct != null && ` (${formatQty(item.schedule_comparison.difference_pct)}%)`}
+                          {item.schedule_comparison.exceeds_threshold && ` · Vượt ${item.schedule_comparison.threshold_pct}%`}
+                          {item.schedule_comparison.applied && " · Đang dùng số bảng"}
+                          {item.schedule_comparison.stale && " · Ô nguồn cần chọn lại"}
+                        </div>
+                      )}
                       {item.unit_mapping_needs_review && (
                         <p className="mt-1 text-xs font-medium text-amber-800" title={item.ai_reason ?? undefined}>
                           Cần ghép lại định mức do đơn vị CAD khác loại

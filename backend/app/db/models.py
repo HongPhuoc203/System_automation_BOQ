@@ -245,6 +245,7 @@ class Sheet(Base):
     floor_inferred: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     detail_scale_denominators: Mapped[list[int]] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
     frame_corners: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    schedules: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
     included: Mapped[bool] = mapped_column(Boolean)
     confirmed: Mapped[bool] = mapped_column(Boolean)
 
@@ -424,6 +425,7 @@ class BoqItem(TimestampMixin, Base):
     )
     sheet_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("cad_sheets.id", ondelete="SET NULL"))
     sheet_breakdown: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    cad_schedule_reference: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB)
     sheet_excluded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     cad_rule_previous_description: Mapped[Optional[str]] = mapped_column(Text)
 
@@ -536,7 +538,8 @@ class BoqItem(TimestampMixin, Base):
     def has_manual_quantity(self) -> bool:
         return bool(
             self.user_modified_quantity or (self.calculation_formula or "").startswith("Chỉnh tay")
-            or (self.total_qty is not None and self.total_qty != self.horizontal_qty + self.vertical_qty)
+            or (self.total_qty is not None and self.total_qty != self.horizontal_qty + self.vertical_qty
+                and not (self.calculation_formula or "").startswith("Bảng thống kê: "))
         )
 
 

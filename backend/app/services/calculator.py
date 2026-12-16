@@ -166,8 +166,15 @@ class BoqCalculatorService:
         item.horizontal_qty = quantities.horizontal_qty
         item.vertical_qty = quantities.vertical_qty
         if not manual_quantity:
-            item.total_qty = quantities.total_qty
-            item.calculation_formula = quantities.formula
+            schedule = item.cad_schedule_reference or {}
+            if schedule and schedule.get("plan_formula") != quantities.formula:
+                item.cad_schedule_reference = {**schedule, "plan_formula": quantities.formula}
+            if schedule.get("use_schedule") and not schedule.get("stale"):
+                item.total_qty = Decimal(schedule["value"])
+                item.calculation_formula = f"Bảng thống kê: {schedule['sheet']} · {item.total_qty} {item.unit}"
+            else:
+                item.total_qty = quantities.total_qty
+                item.calculation_formula = quantities.formula
         elif item.user_modified_quantity is not True:
             item.user_modified_quantity = True
 
