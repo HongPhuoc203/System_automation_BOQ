@@ -1,0 +1,91 @@
+id: bn_nuoc
+split: dev
+project_mode: PRIVATE
+pricing_date: '2026-11-21'
+unit_confirmation: 4
+scope: scope-uncertain
+drawings:
+- id: bn_nuoc
+  file: docs/dxf/NUOC 16.07.26.dxf
+quote:
+  file: docs/BN/BG-ME TOAN CAU BN  (2026.11.21).xls
+  sheets:
+    B2-CAP THOAT:
+      first_row: 15
+      description: B
+      unit: D
+      quantity: E
+      unit_price: L
+      amount: M
+      line_no: A
+      scope_header: A5
+anchors:
+- id: wc_symbols
+  quote_sheet: B2-CAP THOAT
+  quote_row: 75
+  quote_text: Xi bệt + vòi xịt
+  cad_selector:
+    unit: count
+    blocks:
+      xb: 1
+      MB DH 4T TC 220 co dien$0$XI: 1
+    sheets: &id001
+      floors:
+      - '1'
+  tolerance_pct: 0
+  confidence: high
+  note: Standard WC and the accessible WC candidate. No brand or standard/accessible split is established by the
+    quote.
+- id: basins
+  quote_sheet: B2-CAP THOAT
+  quote_row: 76
+  quote_text: Lavabo âm bàn đá
+  cad_selector:
+    unit: count
+    blocks:
+      CHAU333: 1
+      MB DH 4T TC 220 co dien$0$A$C744832C0: 1
+    sheets: *id001
+  tolerance_pct: 0
+  confidence: high
+  note: Two basin symbol families. The faucet quote line is separate and has no independent verified block.
+- id: grab_rail_shapes
+  quote_sheet: B2-CAP THOAT
+  quote_row: 83
+  quote_text: Thanh Vịn Inox CAESAR GB131V
+  additional_quote_rows:
+  - quote_sheet: B2-CAP THOAT
+    quote_row: 84
+    quote_text: Thanh Vịn Inox CAESAR GB102V
+  cad_selector:
+    unit: count
+    blocks:
+      LONG - PVT: 2
+      TAY VIN INOX KTKTKT: 1
+    sheets: *id001
+  tolerance_pct: 0
+  confidence: provisional
+  note: Phase 4A identifies two rail shapes per LONG block and one per TAY VIN block. The CAESAR models cannot
+    be separated.
+- id: floor_drain_candidate
+  quote_sheet: B2-CAP THOAT
+  quote_row: 82
+  quote_text: Gas thoát sàn D90 Inox 304
+  cad_selector:
+    unit: count
+    blocks:
+      '*U250': 1
+    layer: A-TOILET
+    sheets: *id001
+  tolerance_pct: 0
+  confidence: provisional
+  note: Candidate floor drain on an architectural layer. Phase 4A used a raw check outside the parser; the live
+    BOQ may omit it.
+not_derivable:
+  classification: guess
+  rules:
+  - labour
+  - testing
+  - transport
+  - general_accessories
+  - services_and_overheads

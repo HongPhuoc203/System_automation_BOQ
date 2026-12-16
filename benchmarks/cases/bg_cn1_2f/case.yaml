@@ -1,0 +1,169 @@
+id: bg_cn1_2f
+split: dev
+project_mode: PRIVATE
+pricing_date: '2026-12-02'
+unit_confirmation: 4
+drawings:
+- id: bg_cn1_2f
+  file: docs/dxf/CN1-2F New layout - A1 - Rev 12026.11.21.dxf
+quote:
+  file: docs/BG/2026.12.02 BG Dieu Hoa nha may Bac Giang.xlsx
+  sheets:
+    Nhà máy số 3:
+      first_row: 5
+      description: B
+      unit: D
+      quantity: E
+      unit_price: H
+      amount: I
+      line_no: A
+    'Nhà máy số 5 ':
+      first_row: 5
+      description: B
+      unit: D
+      quantity: E
+      unit_price: H
+      amount: I
+      line_no: A
+anchors:
+- id: workshop_3_copper
+  quote_sheet: Nhà máy số 3
+  quote_row: 20
+  quote_text: Ống đồng Ø9.5 dày 0.81mm, kèm báo ôn dày 19mm
+  additional_quote_rows:
+  - quote_sheet: Nhà máy số 3
+    quote_row: 21
+    quote_text: Ống đồng Ø12.7 dày 0.81mm, kèm báo ôn dày 19mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 22
+    quote_text: Ống đồng Ø15.9 dày 0.81mm, kèm báo ôn dày 19mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 23
+    quote_text: Ống đồng Ø19.5 dày 1.0mm, kèm báo ôn dày 19mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 24
+    quote_text: Ống đồng Ø22.2 dày 1.2mm, kèm báo ôn dày 25mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 25
+    quote_text: Ống đồng 25,4 dày 1.27mm, kèm báo ôn dày 25mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 26
+    quote_text: Ống đồng 31,8 dày 1.3mm, kèm báo ôn dày 25mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 27
+    quote_text: Ống đồng 38,1 dày 1.3mm, kèm báo ôn dày 25mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 28
+    quote_text: Ống đồng 41,3 dày 1,4mm, kèm báo ôn dày 25mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 29
+    quote_text: Ống đồng 44,5 dày 1,5mm, kèm báo ôn dày 25mm
+  cad_selector:
+    unit: m
+    layer: 1. ỐNG ĐỒNG
+    measure: horizontal
+    sheets:
+      labels:
+      - S05
+      - S07
+  tolerance_pct: 2
+  confidence: provisional
+  note: Phase 4A associates S05/S07 with workshop 3. The route layer does not establish diameter splits.
+- id: workshop_5_copper
+  quote_sheet: 'Nhà máy số 5 '
+  quote_row: 21
+  quote_text: Ống đồng Ø9.5 dày 0.81mm, kèm báo ôn dày 19mm
+  additional_quote_rows:
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 22
+    quote_text: Ống đồng Ø12.7 dày 0.81mm, kèm báo ôn dày 19mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 23
+    quote_text: Ống đồng Ø15.9 dày 0.81mm, kèm báo ôn dày 19mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 24
+    quote_text: Ống đồng Ø19.5 dày 1.0mm, kèm báo ôn dày 19mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 25
+    quote_text: Ống đồng Ø22.2 dày 1.2mm, kèm báo ôn dày 25mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 26
+    quote_text: Ống đồng 25,4 dày 1.27mm, kèm báo ôn dày 25mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 27
+    quote_text: Ống đồng 31,8 dày 1.3mm, kèm báo ôn dày 25mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 28
+    quote_text: Ống đồng 38,1 dày 1.3mm, kèm báo ôn dày 25mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 29
+    quote_text: Ống đồng 41,3 dày 1,4mm, kèm báo ôn dày 25mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 30
+    quote_text: Ống đồng 44,5 dày 1,5mm, kèm báo ôn dày 25mm
+  cad_selector:
+    unit: m
+    layer: 1. ỐNG ĐỒNG
+    measure: horizontal
+    sheets:
+      labels:
+      - S06
+      - S10
+      - S12
+  tolerance_pct: 2
+  confidence: provisional
+  note: Phase 4A associates S06/S10/S12 with workshop 5. The route layer does not establish diameter splits.
+- id: workshop_3_condensate
+  quote_sheet: Nhà máy số 3
+  quote_row: 40
+  quote_text: Ống thoát nước ngưng PVC D27mm-C1 kèm bảo ôn dày 13mm
+  additional_quote_rows:
+  - quote_sheet: Nhà máy số 3
+    quote_row: 41
+    quote_text: Ống thoát nước ngưng PVC D48mm-C1 kèm bảo ôn dày 13mm
+  - quote_sheet: Nhà máy số 3
+    quote_row: 42
+    quote_text: Ống thoát nước ngưng PVC D60mm-C1 kèm bảo ôn dày 13mm
+  cad_selector:
+    unit: m
+    layer: 1. ỐNG NƯỚC NGƯNG
+    measure: horizontal
+    sheets:
+      labels:
+      - S05
+      - S07
+  tolerance_pct: 2
+  confidence: provisional
+  note: Phase 4A guessed the workshop scope. Compare aggregate horizontal lengths across diameters.
+- id: workshop_5_condensate
+  quote_sheet: 'Nhà máy số 5 '
+  quote_row: 41
+  quote_text: Ống thoát nước ngưng PVC D27mm-C1 kèm bảo ôn dày 13mm
+  additional_quote_rows:
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 42
+    quote_text: Ống thoát nước ngưng PVC D48mm-C1 kèm bảo ôn dày 13mm
+  - quote_sheet: 'Nhà máy số 5 '
+    quote_row: 43
+    quote_text: Ống thoát nước ngưng PVC D60mm-C1 kèm bảo ôn dày 13mm
+  cad_selector:
+    unit: m
+    layer: 1. ỐNG NƯỚC NGƯNG
+    measure: horizontal
+    sheets:
+      labels:
+      - S06
+      - S10
+      - S12
+  tolerance_pct: 2
+  confidence: provisional
+  note: The selected plans had no measured condensate route in Phase 4A. Keep this anchor to reveal absent pipeline
+    output.
+not_derivable:
+  classification: guess
+  rules:
+  - labour
+  - testing
+  - transport
+  - general_accessories
+  - services_and_overheads

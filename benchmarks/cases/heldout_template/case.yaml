@@ -1,0 +1,20 @@
+id: heldout_template
+split: heldout
+template: true
+project_mode: PRIVATE
+pricing_date: null
+province_code: null
+unit_confirmation: null
+drawings: []
+quote:
+  file: null
+  sheets: {}
+anchors: []
+not_derivable:
+  classification: guess
+  rules:
+  - labour
+  - testing
+  - transport
+  - general_accessories
+  - services_and_overheads

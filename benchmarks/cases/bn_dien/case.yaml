@@ -1,0 +1,125 @@
+id: bn_dien
+split: dev
+project_mode: PRIVATE
+pricing_date: '2026-11-21'
+unit_confirmation: 4
+drawings:
+- id: bn_dien
+  file: docs/dxf/DIEN  16.07.26.dxf
+quote:
+  file: docs/BN/BG-ME TOAN CAU BN  (2026.11.21).xls
+  sheets:
+    B1-DIEN, DIEN NHE:
+      first_row: 15
+      description: B
+      unit: E
+      quantity: F
+      unit_price: M
+      amount: N
+      line_no: A
+      scope_header: A5
+anchors:
+- id: basement_double_tube_proxy
+  quote_sheet: B1-DIEN, DIEN NHE
+  quote_row: 100
+  quote_text: Đèn led bán nguyệt 55w
+  cad_selector:
+    unit: count
+    blocks:
+      $equip$00001160: 1
+    sheets:
+      floors:
+      - Hầm
+      caption_regex: ^mat bang chieu sang
+  tolerance_pct: 0
+  confidence: provisional
+  note: Double-tube fluorescent CAD symbol is a numeric proxy for the quoted LED fixture, not a specification
+    match.
+- id: round_downlight_candidate
+  quote_sheet: B1-DIEN, DIEN NHE
+  quote_row: 103
+  quote_text: Đèn downlight âm trần - 8W
+  cad_selector:
+    unit: count
+    blocks:
+      '*U264': 1
+    sheets:
+      floors:
+      - '1'
+      caption_regex: ^mat bang dinh vi den
+  tolerance_pct: 0
+  confidence: provisional
+  note: Round fixture candidate on the floor-one placement plan; wattage is unverified.
+- id: switch_family
+  quote_sheet: B1-DIEN, DIEN NHE
+  quote_row: 113
+  quote_text: Công tắc đơn lắp chìm 10A-250V
+  additional_quote_rows:
+  - quote_sheet: B1-DIEN, DIEN NHE
+    quote_row: 114
+    quote_text: Công tắc đôi lắp chìm 10A-250V
+  - quote_sheet: B1-DIEN, DIEN NHE
+    quote_row: 115
+    quote_text: Công tắc đơn đảo chiều lắp chìm 10A-250V
+  - quote_sheet: B1-DIEN, DIEN NHE
+    quote_row: 116
+    quote_text: Công tắc đôi đảo chiều lắp chìm 10A-250V
+  - quote_sheet: B1-DIEN, DIEN NHE
+    quote_row: 117
+    quote_text: Công tắc ba đảo chiều lắp chìm 10A-250V
+  cad_selector:
+    unit: count
+    blocks:
+      '*U159': 1
+      '*U160': 1
+      '*U161': 1
+      '*U168': 1
+      '*U169': 1
+      '*U170': 1
+    sheets:
+      caption_regex: ^mat bang dien cong tac
+  tolerance_pct: 0
+  confidence: provisional
+  note: Phase 4A compared these names on the switch plans as one family. CAD does not identify gang or switching
+    variants.
+- id: socket_family
+  quote_sheet: B1-DIEN, DIEN NHE
+  quote_row: 118
+  quote_text: Ổ cắm đôi 3 cực 16A-250V gắn tường
+  additional_quote_rows:
+  - quote_sheet: B1-DIEN, DIEN NHE
+    quote_row: 119
+    quote_text: Ổ cắm đôi 3 cực 16A-250V (chống nước)
+  cad_selector:
+    unit: count
+    blocks:
+      O8: 1
+    sheets:
+      caption_regex: ^mat bang dien o cam
+  tolerance_pct: 0
+  confidence: provisional
+  note: Socket candidate on the socket plans. Wet and dry variants cannot be distinguished.
+- id: tray_50mm_proxy
+  quote_sheet: B1-DIEN, DIEN NHE
+  quote_row: 77
+  quote_text: Máng cáp sơn tĩnh điện, W50xH50, tôn dầy 1.2mm có nắp
+  cad_selector:
+    unit: m
+    blocks:
+      dien 1: 1
+      mang t1: 1
+    measure: horizontal
+    sheets:
+      caption_regex: ^mat bang thang mang
+  tolerance_pct: 2
+  confidence: provisional
+  note: Phase 4A used nested outlines of the 50 mm tray. This benchmark only accepts an actual BOQ length and
+    cannot convert an INSERT count to metres.
+not_derivable:
+  classification: guess
+  rules:
+  - labour
+  - testing
+  - transport
+  - general_accessories
+  - services_and_overheads

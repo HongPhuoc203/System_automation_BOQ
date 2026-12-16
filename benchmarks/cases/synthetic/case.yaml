@@ -1,0 +1,66 @@
+id: synthetic
+split: dev
+self_test: true
+project_mode: PRIVATE
+pricing_date: '2026-12-01'
+unit_confirmation: 4
+drawings:
+- id: synthetic
+  file: synthetic.dxf
+quote:
+  file: synthetic.xlsx
+  sheets:
+    Synthetic:
+      first_row: 2
+      description: B
+      unit: C
+      quantity: D
+      unit_price: E
+      amount: F
+      line_no: A
+anchors:
+- id: wc
+  quote_sheet: Synthetic
+  quote_row: 2
+  quote_text: WC fixture
+  cad_selector:
+    unit: count
+    blocks:
+      WC_BENCH: 1
+  tolerance_pct: 2
+  confidence: high
+  note: Known generated fixture and quote.
+- id: pipe
+  quote_sheet: Synthetic
+  quote_row: 3
+  quote_text: Pipe
+  cad_selector:
+    unit: m
+    layer: ME_PIPE
+    measure: horizontal
+    sheets:
+      labels:
+      - S01
+      - S02
+  tolerance_pct: 2
+  confidence: high
+  note: Known generated fixture and quote.
+- id: socket
+  quote_sheet: Synthetic
+  quote_row: 5
+  quote_text: Socket absent from CAD
+  cad_selector:
+    unit: count
+    blocks:
+      SOCKET_BENCH: 1
+  tolerance_pct: 2
+  confidence: high
+  note: Known generated fixture and quote.
+not_derivable:
+  classification: guess
+  rules:
+  - labour
+  - testing
+  - transport
+  - general_accessories
+  - services_and_overheads
