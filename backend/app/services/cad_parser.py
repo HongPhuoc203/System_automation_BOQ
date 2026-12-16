@@ -819,10 +819,7 @@ class CadParserService:
             "sheet_metadata_checked": True,
         }
 
-        warnings = warning_detector.finish(empty=not block_aggregates and not polyline_aggregates)
-        warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
-        warnings.extend(dedup_warnings)
-        warnings.extend(route_warnings)
+        outline_warnings = []
         if outline_roots:
             from app.services.cad_outlines import measure_outlines, source_key
 
@@ -840,12 +837,17 @@ class CadParserService:
                 synthetic_block = source_key(name)
                 polyline_aggregates.append(PolylineAggregate(layer, "POLYLINE", count, Decimal(f"{length:.4f}"),
                                                              sheet_breakdown=breakdown, block_name=synthetic_block))
-                warnings.append(CadWarning(code="BLOCK_OUTLINE_ESTIMATE", severity="warning", layer=layer, block=synthetic_block,
-                                           message=f"Chiều dài trong block {name} được ước tính từ diện tích và bề rộng đường viền.",
-                                           suggestion="Kiểm tra bề rộng và đường tim. Phụ kiện và đoạn uốn chỉ là ước tính.",
-                                           value={"source_block": name, "length_m": round(length, 4), "outline_count": count}))
+                outline_warnings.append(CadWarning(code="BLOCK_OUTLINE_ESTIMATE", severity="warning", layer=layer, block=synthetic_block,
+                                                   message=f"Chiều dài trong block {name} được ước tính từ diện tích và bề rộng đường viền.",
+                                                   suggestion="Kiểm tra bề rộng và đường tim. Phụ kiện và đoạn uốn chỉ là ước tính.",
+                                                   value={"source_block": name, "length_m": round(length, 4), "outline_count": count}))
             stats["total_polyline_layers"] = len({line.layer_name for line in polyline_aggregates})
             stats["total_polyline_length_m"] = float(sum(line.total_length_m for line in polyline_aggregates))
+        warnings = warning_detector.finish(empty=not block_aggregates and not polyline_aggregates)
+        warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
+        warnings.extend(dedup_warnings)
+        warnings.extend(route_warnings)
+        warnings.extend(outline_warnings)
         schedules = read_schedules(msp, takeoff, style_fonts)
         for table in schedules:
             if table["confidence"] == "low":
