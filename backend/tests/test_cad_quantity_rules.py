@@ -1,8 +1,11 @@
 import ezdxf
 import pytest
 from decimal import Decimal
+from unittest.mock import Mock
 
+from app.db.models import BoqItem, Project, QuoteType
 from app.services.cad_parser import CadParserService
+from app.services.calculator import BoqCalculatorService, QuantityCalcResult
 
 
 @pytest.mark.parametrize("item_name, winner, rule", [
@@ -79,3 +82,74 @@ def test_route_overlap_keeps_raw_by_default_and_reports_both_values(tmp_path, se
     route, = applied.polyline_aggregates
     assert route.total_length_m == Decimal(merged)
     assert route.sheet_breakdown[0]["length_rule"] == "merged"
+
+
+@pytest.mark.parametrize("shape", ["jitter", "irregular", "notes"])
+def test_schedule_reader_recovers_explicit_cells_or_preserves_raw_text(tmp_path, shape):
+    path = tmp_path / "schedule.dxf"
+    doc = ezdxf.new()
+    doc.units = 4
+    doc.layers.new("FRAME")
+    model = doc.modelspace()
+    model.add_lwpolyline([(0, 0), (14_000, 0), (14_000, 10_000), (0, 10_000)], close=True,
+                         dxfattribs={"layer": "FRAME"})
+    model.add_mtext("MẶT BẰNG TẦNG 1", dxfattribs={"insert": (1000, 1000), "char_height": 100})
+    if shape != "notes":
+        model.add_text("BẢNG THỐNG KÊ ĐƯỜNG ỐNG", dxfattribs={"insert": (1900, 8400), "height": 100})
+    fixture = [("STT", "Đường kính", "Chiều dài", "ĐVT"), ("1", "Ø22", "12,75", "m"), ("2", "Ø32", "8", "m")]
+    if shape == "notes":
+        fixture = [("Lắp treo", "Cao độ", "Theo bản vẽ", "Kiểm tra"), ("1", " chú ý", "12", "m"), ("2", "Ø32", "8", "m")]
+    quantity_handles = []
+    for row, values in enumerate(fixture):
+        for column, value in enumerate(values):
+            x = 1800 + column * 1500 + ((column + row) % 3 - 1) * 8
+            y = 8000 - row * 400 + ((column + 2 * row) % 3 - 1) * 12
+            if shape == "irregular" and row and column == 2:
+                x += 550
+            entity = model.add_text(value, dxfattribs={"insert": (x, y), "height": 100})
+            if row and column == 2:
+                quantity_handles.append(entity.dxf.handle)
+    doc.saveas(path)
+
+    result = CadParserService().parse_dxf_file(path)
+    tables = result.schedules
+    if shape == "notes":
+        assert tables == []
+        return
+    table, = tables
+    assert table["sheet_id"] == str(result.sheets[0].id)
+    if shape == "irregular":
+        assert table["confidence"] == "low" and table["rows"] == []
+        assert set(quantity_handles) <= {cell["handle"] for cell in table["raw_cells"]}
+        assert any(warning["code"] == "CAD_SCHEDULE_UNCERTAIN" for warning in result.warnings)
+    else:
+        assert table["confidence"] == "high"
+        assert [cell["text"] for cell in table["header"]] == list(fixture[0])
+        assert table["numeric_columns"] == [2]
+        quantities = [row["cells"][2] for row in table["rows"]]
+        assert [(cell["value"], cell["unit"], cell["handle"]) for cell in quantities] == [
+            ("12.75", "m", quantity_handles[0]), ("8", "m", quantity_handles[1]),
+        ]
+
+
+def test_schedule_quantity_is_opt_in_and_reverts_to_measured_when_stale():
+    measured = QuantityCalcResult(Decimal(10), Decimal(2), Decimal(12), "10 + 2")
+    project = Project(quote_type=QuoteType.PRIVATE)
+    item = BoqItem(description="Synthetic pipe", unit="m", horizontal_qty=Decimal(10), vertical_qty=Decimal(2),
+                   total_qty=Decimal(12), cad_schedule_reference={"value": "20", "use_schedule": False, "sheet": "S01"})
+
+    def refresh():
+        BoqCalculatorService.refresh_boq_quantities(Mock(), item, project, measured)
+        assert item.horizontal_qty + item.vertical_qty == Decimal(12)
+        assert not item.has_manual_quantity
+
+    refresh()
+    assert item.total_qty == Decimal(12)
+    item.cad_schedule_reference = {**item.cad_schedule_reference, "use_schedule": True}
+    refresh()
+    assert item.total_qty == Decimal(20)
+    refresh()
+    assert item.total_qty == Decimal(20)
+    item.cad_schedule_reference = {**item.cad_schedule_reference, "stale": True}
+    refresh()
+    assert item.total_qty == Decimal(12)
