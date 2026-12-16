@@ -1,0 +1,6 @@
+note: The copper BOQ row spans both workshops and all diameters. An individual schedule cell cannot stand for that row. The engineer keeps the measured length while checking which coincident routes are separate pipes.
+actions:
+  - action: route_merge
+    layer: 1. ỐNG ĐỒNG
+    use_merged: false
+    reason: A single layer-wide switch would also remove coincident Workshop 3 geometry. Separate pipes can share an authored trace.

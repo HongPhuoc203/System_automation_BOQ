@@ -20,7 +20,10 @@ WORKSHOP = {"S05": "3", "S07": "3", "S06": "5", "S10": "5", "S12": "5"}
 def load_benchmarks(summary_path=None):
     paths = [summary_path] if summary_path else sorted(REPORTS.glob("summary_*.json"), reverse=True)
     for summary in paths:
-        listed = json.loads(summary.read_text(encoding="utf-8"))["dev"]
+        record = json.loads(summary.read_text(encoding="utf-8"))
+        if record.get("benchmark_mode", "auto") == "assisted":
+            continue
+        listed = record["dev"]
         if {stem.rsplit("_", 1)[0] for stem in listed} == DEV:
             return summary, {stem.rsplit("_", 1)[0]:
                              json.loads((summary.parent / (stem + ".json")).read_text(encoding="utf-8")) for stem in listed}

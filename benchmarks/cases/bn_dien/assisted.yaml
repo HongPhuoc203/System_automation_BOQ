@@ -1,0 +1,30 @@
+note: Phase 4A identified these provisional families. Phase 6 confirmed the repeated switch placements and Phase 7 verified project-only selection. Gang, electrical rating, and wet/dry variants still require engineering review.
+actions:
+  - action: block_class
+    block: '*U159'
+    device_class: switch
+    reason: A repeated symbol in the switch candidate family occurs on a dedicated switch plan.
+  - action: block_class
+    block: '*U160'
+    device_class: switch
+    reason: Phase 6 traces this repeated switch symbol between electrical plan roles.
+  - action: block_class
+    block: '*U161'
+    device_class: switch
+    reason: Repeated placements on the switch plans identify the candidate class without assigning a gang variant.
+  - action: block_class
+    block: '*U168'
+    device_class: switch
+    reason: The basement switch sheet and lighting plan contain the same candidate symbol placement.
+  - action: block_class
+    block: '*U169'
+    device_class: switch
+    reason: Classify the Phase 4A switch-family candidate consistently. A dedicated-sheet copy is not established for this alias.
+  - action: block_class
+    block: '*U170'
+    device_class: switch
+    reason: Classify the Phase 4A switch-family candidate consistently. A dedicated-sheet copy is not established for this alias.
+  - action: block_class
+    block: O8
+    device_class: socket
+    reason: The Phase 4A floor-one socket plan identifies this candidate family. The quote variants remain unresolved.

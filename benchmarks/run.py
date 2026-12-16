@@ -7,6 +7,7 @@ from decimal import Decimal
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 import json
 import os
 import sqlite3
@@ -16,9 +17,10 @@ import httpx
 import yaml
 
 from . import synthetic
+from .assisted import DISCLAIMER, apply_actions, read_actions
 from .live import ROOT, application_snapshot, collect_case, git, verify_stack
 from .quote import NOT_DERIVABLE_RULES, read_quote, reference_lines
-from .report import markdown, score, summary
+from .report import markdown, score, summary, value_accuracy
 
 
 CASES = ROOT / "benchmarks" / "cases"
@@ -90,7 +92,7 @@ def saved_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
 
 
-def run_one(path, case, client, snapshot, args, timestamp):
+def run_one(path, case, client, snapshot, args, timestamp, plan=None):
     with TemporaryDirectory(prefix="mande-benchmark-") as temporary:
         base = Path(temporary) if case.get("self_test") else ROOT
         if case.get("self_test"):
@@ -107,7 +109,25 @@ def run_one(path, case, client, snapshot, args, timestamp):
         first, rerun = (None, False)
         if case["split"] == "heldout":
             first, rerun = register_heldout(path, snapshot["application_commit"], args.allow_rerun, LEDGER)
-        project, drawings, seconds = collect_case(client, case, paths, args.timeout)
+        begin = monotonic()
+        project, drawings, seconds = collect_case(client, case, paths, args.timeout, args.mode)
+        assistance = None
+        if plan is not None:
+            before = value_accuracy(score(case, reference, groups, drawings))
+            actions = plan["actions"]
+            drawings = apply_actions(client, project, drawings, actions, args.timeout)
+            seconds = round(monotonic() - begin, 3)
+        outcome = score(case, reference, groups, drawings)
+        accuracy = value_accuracy(outcome)
+        if plan is not None:
+            delta = (accuracy["accurate_value_pct"] - before["accurate_value_pct"]
+                     if accuracy["accurate_value_pct"] is not None else None)
+            reduction = before["estimated_anchor_error_vnd"] - accuracy["estimated_anchor_error_vnd"]
+            count = len(actions)
+            assistance = {"label": DISCLAIMER, "decision_count": count, "actions": actions, "note": plan.get("note"),
+                          "manifest_sha256": plan["sha256"], "before_actions": before, "gain_pct_points": delta,
+                          "gain_per_decision_pct_points": delta / count if count and delta is not None else None,
+                          "error_reduction_vnd": reduction, "error_reduction_per_decision_vnd": reduction / count if count else None}
         result = {
             **snapshot, "case_id": case["id"], "split": case["split"], "mode": case["project_mode"],
             "scope": case.get("scope"), "self_test": case.get("self_test", False),
@@ -115,8 +135,8 @@ def run_one(path, case, client, snapshot, args, timestamp):
             "first_heldout_application_commit": first, "rerun_after_code_change": rerun,
             "report_stem": f"{case['id']}_{timestamp}", "timestamp_utc": timestamp,
             "project_id": project, "seconds": seconds, "inputs": hashes, "quote_headers": headers,
-            "quote_lines_without_quantity": uncached, "drawings": drawings,
-            **score(case, reference, groups, drawings),
+            "quote_lines_without_quantity": uncached, "drawings": drawings, "benchmark_mode": args.mode,
+            "assistance": assistance, "value_accuracy": accuracy, **outcome,
         }
         saved_json(REPORTS / (result["report_stem"] + ".json"), result)
         (REPORTS / (result["report_stem"] + ".md")).write_text(markdown(result), encoding="utf-8")
@@ -132,6 +152,7 @@ def options():
     group.add_argument("--all", action="store_true")
     group.add_argument("--split", choices=("dev", "heldout"))
     parser.add_argument("--allow-rerun", action="store_true", help="Permit and label a held-out run after an application change.")
+    parser.add_argument("--mode", choices=("auto", "assisted"), default="auto")
     parser.add_argument("--compose-project", default=os.environ.get("MANDE_BENCHMARK_COMPOSE", "mande_phase4b_e2e_20261216"))
     parser.add_argument("--port", type=int, default=18000)
     parser.add_argument("--timeout", type=float, default=600, help="Case processing timeout in seconds.")
@@ -152,6 +173,10 @@ def main():
             continue
         if case.get("template"):
             skipped.append((case["id"], "template awaiting drawing and quote"))
+        elif args.mode == "assisted" and (case["split"] != "dev" or case.get("self_test")):
+            skipped.append((case["id"], "assisted decisions are limited to real dev cases"))
+        elif args.mode == "assisted" and not path.with_name("assisted.yaml").is_file():
+            skipped.append((case["id"], "no assisted plan declared"))
         else:
             selected.append((path, case))
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -163,19 +188,24 @@ def main():
             for path, case in selected:
                 print(f"Running {case['id']} [{case['split']}]", flush=True)
                 try:
-                    result = run_one(path, case, client, snapshot, args, timestamp)
+                    plan = None
+                    if args.mode == "assisted":
+                        plan_path = path.with_name("assisted.yaml")
+                        plan = {**read_actions(plan_path), "sha256": sha_file(plan_path)}
+                    result = run_one(path, case, client, snapshot, args, timestamp, plan)
                 except (ValueError, OSError, httpx.HTTPError, KeyError, sqlite3.Error) as exc:
                     errors.append((case["id"], str(exc)))
                     print(f"FAILED {case['id']}: {exc}", file=sys.stderr, flush=True)
                     continue
                 results.append(result)
                 print(f"{result['report_stem']}.md · {result['seconds']:.3f}s · {result['anchor_statuses']}", flush=True)
-    overview = summary(results, skipped)
+    overview = summary(results, skipped, args.mode)
     if errors:
         overview += "\n## Failed\n\n" + "\n".join(f"- {case} · {message}" for case, message in errors) + "\n"
     out = REPORTS / f"summary_{timestamp}.md"
     out.write_text(overview, encoding="utf-8")
     saved_json(out.with_suffix(".json"), {
+        "benchmark_mode": args.mode,
         "dev": [result["report_stem"] for result in results if result["split"] == "dev" and not result["self_test"]],
         "heldout": [result["report_stem"] for result in results if result["split"] == "heldout"],
         "self_test": [result["report_stem"] for result in results if result["self_test"]],

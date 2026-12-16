@@ -753,3 +753,67 @@ schedule_reference|3
 Both downgrades ran in a transaction that rolled back after verifying revision `20261216_0007`. A subsequent read-only query confirmed the isolated database returned to `20261216_0009` with its audit data. The primary PostgreSQL container was offline, and the isolated stack was stopped without deleting data. BG live benchmark elapsed times were 60.218 s, 80.029 s and 84.955 s across the three checkpoints. These single runs included upload and API collection, so they do not isolate the reader or overlap performance. No real held-out project or STATE quote was run. [Migration and audit output](../benchmarks/reports/phase7_migration_and_audit.log)
 
 Local test checkpoints `9f91e86`, `0c0e3be` and `b6080e5` preceded implementation. The mechanism checkpoints are `477198c`, `6da435a` with worker/fixture follow-ups `1d7e42d` and `9de4bfb`, and `7c42afe`.
+
+## Phase 8 — Assisted benchmark and read-only diagnosis
+
+`benchmarks/run.py`, `live.py`, `report.py` and `assisted.py` support separate automatic and assisted runs, verify isolated service and source identity, and retain an explicit action list, before-action baseline and current review reasons. The three `benchmarks/cases/*/assisted.yaml` manifests contain project-specific engineer decisions with reasons. `benchmarks/analysis/phase8.py` reconciles the persisted schedules, exact workbook rows and prior CAD handles, and checks label and leader geometry. `benchmarks/perf/` measures the existing API and worker entry points with benchmark-only timing wrappers. The Phase 8 changes are confined to the benchmark and this changelog. Timed and scored uploads and rule choices were confined to fresh `mande_e2e` test projects. No migration was required.
+
+### Separate benchmark runs
+
+**Dev data, expert-assisted, not a generalisation estimate.** The independent automatic run reproduced the 16 Phase 7 anchor quantities. The three assisted projects' pre-action baselines matched that independent automatic run. Accurate value means an exact or within-tolerance anchor and uses the known pre-tax quote subtotal as its denominator. The secondary error estimate includes missing anchors and uses grouped quote rates where the CAD cannot allocate a product variant. Per-decision gains divide the total change by the number of declared actions.
+
+| Case | Automatic accurate value | Assisted accurate value | Decisions | Accurate gain per decision | Estimated error reduction | Error reduction per decision | Assisted rows for review |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BN NUOC, scope uncertain | 30.91% | 30.91% | 0 | — | 0 VND | — | 28 |
+| BN DIEN | 0.34% | 0.34% | 7 | 0.00 pp | 3,022,997 VND | 431,857 VND | 36 |
+| BG CN1-2F | 2.22% | 2.22% | 1 | 0.00 pp | 0 VND | 0 VND | 20 |
+
+BN DIEN switches moved from 0 to 28 against 36 quoted. Sockets stayed at 11 against 41. BG’s decision explicitly kept the raw route value because one layer spans both workshops. BN NUOC’s plan abstained given the scope mismatch. An individual schedule cell cannot represent BG’s combined copper BOQ row, so the real assisted manifests made no schedule link. The exact persisted-cell selector is covered by the benchmark tests. [Automatic summary](../benchmarks/reports/summary_20261216T152119642061Z.md), [assisted summary](../benchmarks/reports/summary_20261216T152309478178Z.md), [per-anchor comparison and full diagnosis](../benchmarks/reports/phase8_diagnosis.md)
+
+### Quantity findings
+
+| BG workshop | Quote m | Persisted schedule m | Raw plan m | Merged plan m | Quote/schedule | Quote/raw | Quote/merged |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 794.00 | 661.00 | 663.30 | 463.07 | 1.201 | 1.197 | 1.715 |
+| 5 | 889.00 | 763.00 | 1,175.55 | 742.60 | 1.165 | 0.756 | 1.197 |
+
+All 20 copper quote rows are tabulated by diameter in the diagnosis. Comparable quote/schedule ratios span 1.000–1.463 in workshop 3 and 1.000–1.284 in workshop 5. Raw plan has the smallest workshop 3 total error, 2.30 m less than the schedule. The schedule has the smallest workshop 5 total error, 20.40 m less than merged plan. The aggregate plan layer does not establish per-diameter lengths or quote/plan ratios. Ø9.5 versus Ø9.52 is a provisional nominal comparison. The workbook Ø19.5 and schedule Ø19.1 remain separate. The quote describes insulation and has separate gas-divider rows. The inspected copper rows do not state a numeric waste factor.
+
+| Missing or low anchor | Verified mechanism or limit | VND at stake |
+| --- | --- | ---: |
+| BN NUOC floor drain | Six provisional INSERTs on an excluded layer form three same-floor pairs. The symbol and quote scope still need verification. | 1,151,667 |
+| BN NUOC pipe-size labels | 30 labels had zero eligible pipe routes within the existing radius. 23 had a nearby leader candidate, including an exact leader-tip coincidence with a nested MLINE. Three quote lines share material and size text. | 7,873,969 candidate quote value |
+| BN DIEN basement lights | A high-count rule withheld 120 eligible fluorescent INSERTs. The quoted LED equivalence is unverified. | 15,750,750 |
+| BN DIEN 50 mm tray | Nested closed outlines supply straight-run proxies. The parser does not convert them to centreline quantities. | 187,280,430 |
+| BN DIEN sockets | Eight candidate INSERTs on the basement socket plan and three on floor one. No extra copies of that family were suppressed on included plans. | 5,048,600 estimated shortfall |
+| BG workshop-5 condensate | No named condensate curve intersects the workshop-5 plan frames. The workshop assignment and any unnamed route remain provisional. | 60,204,704 |
+
+The counterfactual counted named unclassified candidates on all included plans using the existing floor deduplication. Switches moved from 0 in the selected disciplines to 34 across plans, against 36 quoted. Sockets remained 11, against 41 quoted. Generalizing to arbitrary blocks would count backgrounds and unrelated equipment. [Handle-level tables and confidence limits](../benchmarks/reports/phase8_diagnosis.md)
+
+### BG performance and verification
+
+All nine timing uploads reached `CALCULATED`. The three current DWGs used the isolated stack's `dwg2dxf` fallback. Three current DXFs and three historical DXFs used identical source bytes. Timing stopped at the first `CALCULATED` poll before unit confirmation. Parse core excludes the three separately timed parser stages. Conversion is part of upload validation on DWG uploads.
+
+| Mean seconds (min–max) | Historical DXF `477198c` | Current DXF `7c42afe` | Current DWG `7c42afe` |
+| --- | ---: | ---: | ---: |
+| Upload to calculated | 40.102 (39.734–40.531) | 51.607 (47.463–55.796) | 50.866 (48.159–53.031) |
+| Conversion | — | — | 2.208 (2.025–2.326) |
+| Parse total | 21.495 (20.572–22.220) | 31.993 (28.754–34.063) | 31.025 (29.831–31.837) |
+| Parse core | 20.468 (19.959–20.969) | 21.544 (19.596–23.409) | 20.436 (19.847–20.894) |
+| Sheet detection | 1.026 (0.614–1.251) | 1.139 (0.600–1.518) | 1.202 (1.190–1.222) |
+| Overlap measurement | — | 8.944 (8.274–9.669) | 9.017 (8.357–9.472) |
+| Schedule reading | — | 0.366 (0.245–0.570) | 0.371 (0.278–0.431) |
+| Calculation and persistence | 0.275 (0.208–0.341) | 0.288 (0.257–0.346) | 0.342 (0.213–0.482) |
+
+The first-pass DXF increase was **11.505 s** on the same stack and input, with disjoint observed ranges. Overlap measurement explains most of the added worker parse time. Phase 7's 60-to-85-second benchmark comparison also timed unit confirmation and readback, so the experiment does not isolate the full historical gap. Automatic approval review rejected a separate confirmation replay on the persisted timing trials because it required changing their confirmed units and recalculating those rows. No confirmation-only timings were collected. The service configuration was restored and the isolated stack was stopped with its data retained. The primary PostgreSQL container stayed offline. [All trials, phase means and standard deviations](../benchmarks/reports/phase8_performance.md)
+
+```text
+Ran 6 tests in 0.076s
+OK
+63 passed, 179 warnings in 32.50s
+tsc --noEmit exit: 0
+Copper quote rows: 20. BN NUOC label handles: 30.
+{'switch_family': Decimal('34'), 'socket_family': Decimal('11')}
+```
+
+Confidence remains limited by the dev-only inputs, the BN NUOC title mismatch, provisional BG workshop ownership, and the absence of verified plan diameter attribution or a contractual waste rule. The isolated DWG trials exercised LibreDWG. ODA, held-out data, and production workloads were outside the measurement.

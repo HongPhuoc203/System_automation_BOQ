@@ -16,6 +16,21 @@ def pct(part, whole):
     return part * 100 / whole if whole else None
 
 
+def value_accuracy(result):
+    """Use priced reference rows once, including priced rows in partially priced anchors."""
+    known = result["known_quote_value"]
+    accurate = ZERO
+    error = ZERO
+    for anchor in result["anchors"]:
+        value = sum((row["value"] for row in anchor["quote_lines"] if row["value"] is not None), ZERO)
+        if anchor["status"] in {"exact", "within_tolerance"}:
+            accurate += value
+        if anchor["expected_quantity"]:
+            error += anchor["absolute_error"] * value / abs(anchor["expected_quantity"])
+    return {"accurate_value": accurate, "accurate_value_pct": pct(accurate, known),
+            "estimated_anchor_error_vnd": error}
+
+
 def quantities(drawings, selector):
     filters = selector.get("sheets", {})
     selected_blocks = {name.casefold(): Decimal(str(weight)) for name, weight in selector.get("blocks", {}).items()}
@@ -145,10 +160,27 @@ def cell(value):
 
 def markdown(result):
     lines = [f"# {result['case_id']} · {result['split'].upper()}", ""]
+    lines += [f"Benchmark mode **{result.get('benchmark_mode', 'auto').upper()}**.", ""]
+    if result.get("assistance") is not None:
+        assist = result["assistance"]
+        lines += [f"**{assist['label']}**", "",
+                  f"Engineer decisions **{assist['decision_count']}**. "
+                  f"Accurate known quote value gain **{fmt(assist['gain_pct_points'])} pp** "
+                  f"({fmt(assist['gain_per_decision_pct_points'], 4)} pp per decision). "
+                  f"Estimated absolute anchor error reduction **{fmt(assist['error_reduction_vnd'], 0)} VND** "
+                  f"({fmt(assist['error_reduction_per_decision_vnd'], 0)} VND per decision).", ""]
+        if assist.get("note"):
+            lines.extend([assist["note"], ""])
+        lines.extend(f"- `{action['action']}` {action.get('block') or action.get('layer')} · {action['reason']}"
+                     for action in assist["actions"])
+        lines.append("")
     if result["rerun_after_code_change"]:
         lines += ["**RERUN AFTER CODE CHANGE**", ""]
     if result["scope"]:
         lines += [f"**{result['scope']}**", ""]
+    if accuracy := result.get("value_accuracy"):
+        lines += [f"Accurate known quote value **{fmt(accuracy['accurate_value_pct'])}%**. "
+                  f"Estimated absolute anchor error **{fmt(accuracy['estimated_anchor_error_vnd'], 0)} VND**.", ""]
     lines += [
         f"Application commit `{result['application_commit']}` · checkout `{result['git_head']}` · {result['mode']}",
         f"Live processing and collection took {result['seconds']:.3f} s. {result['review_rows']} BOQ rows require review.", "",
@@ -189,11 +221,20 @@ def markdown(result):
                      f"{len(drawing['sheets'])} sheets, {len(drawing['rows'])} BOQ rows.")
         codes = Counter(w["code"] for w in drawing["warnings"])
         lines.append("  " + (", ".join(f"{code} × {count}" for code, count in sorted(codes.items())) or "No warnings."))
+    if result.get("assistance") is not None:
+        lines += ["", "### Rows still flagged for review", ""]
+        for drawing in result["drawings"]:
+            for row in drawing["rows"]:
+                if row["cad_review_required"]:
+                    reasons = " / ".join(row.get("cad_review_reasons") or [])
+                    lines.append(f"- {drawing['key']} · `{row['id']}` · {row['layer_name']} / {row['block_name'] or 'route'} · {reasons}")
     return "\n".join(lines) + "\n"
 
 
-def summary(results, skipped):
-    lines = ["# Accuracy benchmark summary", ""]
+def summary(results, skipped, benchmark_mode="auto"):
+    lines = [f"# Accuracy benchmark summary · {benchmark_mode.upper()}", ""]
+    if benchmark_mode == "assisted":
+        lines += ["**Dev data, expert-assisted, not a generalisation estimate.**", ""]
     for key, title in (("dev", "Dev"), ("heldout", "HELD-OUT"), ("self_test", "Self-test")):
         lines.extend([f"## {title}", ""])
         entries = [r for r in results if ("self_test" if r.get("self_test") else r["split"]) == key]
@@ -205,6 +246,10 @@ def summary(results, skipped):
             rerun = " · **RERUN AFTER CODE CHANGE**" if item["rerun_after_code_change"] else ""
             lines.append(f"- [{item['case_id']}]({item['report_stem']}.md){rerun} · {bucket['lines']}/{item['quote_lines']} lines "
                          f"and {fmt(bucket['value_share_pct'])}% of known quote value matched. Anchor results {item['anchor_statuses']}.")
+            if assist := item.get("assistance"):
+                lines.append(f"  {assist['decision_count']} decisions. Accurate value gain {fmt(assist['gain_pct_points'])} pp. "
+                             f"Estimated error reduction {fmt(assist['error_reduction_per_decision_vnd'], 0)} VND per decision. "
+                             f"{item['review_rows']} rows still require review.")
         lines.append("")
     if skipped:
         lines.extend(["## Skipped", "", *(f"- {name} · {reason}" for name, reason in skipped), ""])

@@ -4,12 +4,44 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from benchmarks import synthetic
+from benchmarks.assisted import read_actions, schedule_payload
 from benchmarks.quote import read_quote, reference_lines
-from benchmarks.report import quantities
+from benchmarks.report import quantities, value_accuracy
 from benchmarks.run import CASES, read_case, register_heldout
 
 
 class BenchmarkTests(TestCase):
+    def test_assisted_manifest_requires_reasons_and_exact_action_targets(self):
+        manifest = read_actions(CASES / "bn_dien" / "assisted.yaml")
+        self.assertTrue(manifest["actions"])
+        self.assertTrue(all(action["action"] == "block_class" for action in manifest["actions"]))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "assisted.yaml"
+            path.write_text("actions: [{action: route_merge, layer: ROUTE, use_merged: true}]", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing reason"):
+                read_actions(path)
+
+    def test_assisted_schedule_selector_uses_a_unique_persisted_numeric_cell(self):
+        action = {"layer": "ROUTE", "sheet": "S01", "cell_handle": "AB", "use_schedule": True}
+        grid = {"sheet": "S01", "confidence": "high", "id": "stored-table", "numeric_columns": [0],
+                "rows": [{"id": "stored-row", "cells": [{"value": "12.75", "handle": "AB"}]}]}
+        drawing = {"schedules": [grid], "rows": [{"id": "boq", "layer_name": "ROUTE", "block_name": None}]}
+        row, payload = schedule_payload(action, drawing)
+        self.assertEqual(row, "boq")
+        self.assertEqual((payload["table_id"], payload["row_id"], payload["column"]), ("stored-table", "stored-row", 0))
+        self.assertTrue(payload["use_schedule"])
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            schedule_payload(action, {**drawing, "schedules": [grid, grid]})
+
+    def test_accurate_value_and_absolute_error_are_distinct_metrics(self):
+        result = {"known_quote_value": 800, "anchors": [
+            {"status": "exact", "expected_quantity": 10, "absolute_error": 0, "quote_lines": [{"value": 200}]},
+            {"status": "under", "expected_quantity": 20, "absolute_error": 5, "quote_lines": [{"value": 400}, {"value": None}]},
+        ]}
+        scores = value_accuracy(result)
+        self.assertEqual(scores["accurate_value_pct"], 25)
+        self.assertEqual(scores["estimated_anchor_error_vnd"], 100)
+
     def test_layer_selector_preserves_accented_layer_identity(self):
         rows = [
             {"id": "matched", "layer_name": "ỐNG ĐỒNG", "block_name": None, "unit": "m", "total_qty": "4"},

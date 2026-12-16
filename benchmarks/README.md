@@ -5,6 +5,7 @@ Run from the repository root in the project Python environment. Dependencies are
 ```powershell
 python -m benchmarks.run --case bn_nuoc
 python -m benchmarks.run --all
+python -m benchmarks.run --all --mode assisted
 python -m benchmarks.run --split heldout
 python -m benchmarks.run --case synthetic
 python -m unittest benchmarks.test_benchmark
@@ -53,3 +54,11 @@ The rules are ordered and deliberately narrow. They look for explicit labour, te
 The runner requires the live application checkout to be clean and checks a held-out manifest against its committed bytes. It stores the first application commit in `benchmarks/.state/heldout.sqlite3` before the first upload. Keep this ledger with the benchmark workspace when moving or archiving it. The first commit stays fixed across retries. A different application commit requires `--allow-rerun`, and that report is headed **RERUN AFTER CODE CHANGE**. A docs-only or benchmark-only commit does not change the application hash.
 
 Artifacts are written to the ignored `benchmarks/reports/` directory. Each case has a timestamped JSON and Markdown report with anchors, coverage, extras, sheet contributions, warnings and review counts. The summary keeps **Dev**, **HELD-OUT**, and **Self-test** separate. Detailed reports include local quote information, so share them through the same channels as the source workbooks.
+
+## Assisted mode and diagnostics
+
+Run `--mode auto` and `--mode assisted` separately. Assisted mode takes a fresh isolated copy of each eligible dev case and executes its declared `assisted.yaml` actions through the project and BOQ APIs. An action needs a reason. Block classifications run first and share one recount, route choices follow, and schedule links run last. Route actions specify the exact layer and `use_merged`. Schedule actions specify the case drawing ID, exact BOQ layer, optional block, sheet label, numeric cell handle and `use_schedule`. All selectors must resolve unambiguously. The case may record a reason for taking no action. Assisted mode skips held-out and synthetic cases.
+
+Assisted reports identify the input manifest hash, each decision and the rows still flagged for review. The immediate pre-action snapshot provides the denominator for each project's gain. Compare it with the standalone automatic run for reproducibility. Prices are used only for scoring. An accurate anchor is exact or within its existing tolerance. The estimated absolute anchor error can improve while the accurate-value share stays flat. Per-decision results divide the total deltas by the declared decision count. [Phase 8 diagnosis](analysis/phase8.py)
+
+The timing harness in `benchmarks/perf/` launches benchmark-only timing wrappers around the existing API and worker entry points. Generate a Compose override with `python -m benchmarks.perf.compose`, apply it only to the isolated API and workers, and run `python -m benchmarks.perf.run` with the case inputs and explicit backend source directory. The harness verifies the mounted code and `mande_e2e` before uploading. Report client wall time separately from nested server phases. A historical application can be archived locally for the comparison. Restore the default application services after the timing runs.
