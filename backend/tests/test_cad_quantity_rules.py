@@ -42,6 +42,33 @@ def test_repeated_placement_retains_the_best_discipline_with_trace(tmp_path, ite
     assert {decision["winner_handle"] for decision in decisions} == {handles[int(winner[-1]) - 1]}
     assert {decision["rule"] for decision in decisions} == {rule}
     assert any(warning["code"] == "CAD_DEDUP_DISCIPLINE_REVIEW" for warning in result.warnings) == (rule != "discipline_match")
+    if item_name is None:
+        assert sum(part["unclassified_plan_count"] for part in item.sheet_breakdown) == 1
+        assert all(part["unclassified_plan_rule"] == "included_plan_floor_dedup" for part in item.sheet_breakdown)
+        assert {h for part in item.sheet_breakdown for h in part["unclassified_retained_handles"]} == {handles[0]}
+        assert any(w["code"] == "UNCLASSIFIED_PLAN_TAKEOFF" and w["block"] == item.block_name for w in result.warnings)
+    else:
+        assert all("unclassified_plan_count" not in part for part in item.sheet_breakdown)
+
+
+def test_unclassified_plan_fallback_still_withholds_high_count_and_excluded_layers(tmp_path):
+    path = tmp_path / "unclassified-withheld.dxf"
+    from sheet_fixture import make_sheet_fixture
+
+    make_sheet_fixture(path)
+    doc = ezdxf.readfile(path)
+    doc.blocks.new("NUMEROUS").add_circle((0, 0), 30)
+    doc.layers.new("A-DECORATION")
+    model = doc.modelspace()
+    for index in range(101):
+        model.add_blockref("NUMEROUS", (2000 + index * 40, 8000), dxfattribs={"layer": "ME_DEVICE"})
+    model.add_blockref("NUMEROUS", (4_000, 5_000), dxfattribs={"layer": "A-DECORATION"})
+    model.add_blockref("WC", (4_000, 5_000), dxfattribs={"layer": "A-DECORATION"})
+    doc.saveas(path)
+    result = CadParserService().parse_dxf_file(path)
+    assert not any(row.block_name == "NUMEROUS" or row.layer_name == "A-DECORATION" for row in result.block_aggregates)
+    assert any(w["code"] == "UNMAPPED_HIGH_COUNT_BLOCK" and w["block"] == "NUMEROUS" and w["value"]["count"] == 101
+               for w in result.warnings)
 
 
 @pytest.mark.parametrize("second, merged", [

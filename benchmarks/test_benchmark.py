@@ -11,6 +11,21 @@ from benchmarks.run import CASES, read_case, register_heldout
 
 
 class BenchmarkTests(TestCase):
+    def test_only_explicit_unclassified_takeoff_can_bypass_a_sheet_role_filter(self):
+        sheets = [{"id": name, "label": name, "caption": caption, "floor_guess": "1", "discipline_guess": None,
+                   "included": True, "confirmed": True, "type_guess": "plan"}
+                  for name, caption in (("tray", "Tray plan"), ("switch", "Switch plan"))]
+        parts = [{"sheet_id": "tray", "count": 1, "unclassified_plan_count": 1},
+                 {"sheet_id": "switch", "count": 0, "unclassified_plan_count": 0}]
+        row = {"id": "switches", "layer_name": "DEVICES", "block_name": "SYM", "unit": "count", "total_qty": "1",
+               "sheet_breakdown": parts}
+        draw = {"key": "test", "sheets": sheets, "rows": [row]}
+        selector = {"unit": "count", "blocks": {"SYM": 1}, "sheets": {"caption_regex": "^switch"}}
+        self.assertEqual(quantities([draw], selector)[0], 1)
+        for part in parts:
+            part.pop("unclassified_plan_count")
+        self.assertEqual(quantities([draw], selector)[0], 0)
+
     def test_outline_width_selector_counts_only_the_declared_width(self):
         sheet = {"id": "sheet", "label": "S01", "caption": "Plan", "floor_guess": "1",
                  "discipline_guess": None, "included": True, "confirmed": True}
