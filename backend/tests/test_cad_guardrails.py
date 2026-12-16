@@ -198,7 +198,7 @@ def test_worker_persists_warnings_visible_in_drawing_status(api, monkeypatch):
     client, api_db = api
     drawing = drawing_row(filename="architecture_only.dxf")
     worker_db = MagicMock()
-    worker_db.get.return_value = drawing
+    worker_db.get.side_effect = lambda model, _key: {Drawing: drawing, Project: Project(cad_merged_route_layers=[])}[model]
     monkeypatch.setattr(tasks, "SyncSessionLocal", MagicMock())
     tasks.SyncSessionLocal.return_value.__enter__.return_value = worker_db
     monkeypatch.setattr(tasks.storage_service, "download_to_file",
