@@ -3,9 +3,78 @@ from pathlib import Path
 
 import pytest
 import ezdxf
+from ezdxf.math import Matrix44
 
 from app.services.cad_parser import CadParserService
 from sheet_fixture import make_sheet_fixture
+
+
+def test_no_frames_warns_that_whole_drawing_counts_are_used():
+    path = Path(__file__).parent / "fixtures" / "bad_drawings" / "clean.dxf"
+    parsed = CadParserService().parse_dxf_file(path)
+    warning, = [w for w in parsed.warnings if w["code"] == "NO_SHEETS_DETECTED"]
+    assert warning["severity"] == "warning"
+    assert "trùng" in warning["message"]
+
+
+def test_rotated_frames_clip_routes_and_deduplicate_at_local_positions(tmp_path):
+    path = tmp_path / "rotated.dxf"
+    make_sheet_fixture(path)
+    doc = ezdxf.readfile(path)
+    for entity in doc.modelspace():
+        kind = entity.dxftype()
+        if kind == "LWPOLYLINE":
+            x = list(entity.get_points("xy"))[0][0]
+        elif kind == "LINE":
+            x = entity.dxf.start.x + 1000
+        else:
+            x = entity.dxf.insert.x
+        origin = x // 18_000 * 18_000
+        entity.transform(Matrix44.translate(-origin, 0, 0) @ Matrix44.z_rotate(0.32)
+                         @ Matrix44.translate(origin, 0, 0))
+    doc.saveas(path)
+    parsed = CadParserService().parse_dxf_file(path, block_rules={"SCOOTER": {"action": "ignore"}})
+    assert len(parsed.sheets) == 5
+    wc, = parsed.block_aggregates
+    assert wc.quantity_count == 9
+    pipe, = parsed.polyline_aggregates
+    assert pipe.total_length_m == Decimal("28")
+
+
+def test_printed_scale_formats_ignore_secondary_detail_scales(tmp_path):
+    path = tmp_path / "printed-scales.dxf"
+    doc = ezdxf.new()
+    doc.units = 4
+    model = doc.modelspace()
+    for index, scale in enumerate(("1/300", "1:300", "TL 1/300", "TỈ LỆ: 1/300", "TỶ LỆ 1/300", "SCALE 1:300")):
+        x = index * 150_000
+        model.add_lwpolyline([(x, 0), (x+126_000, 0), (x+126_000, 89_100), (x, 89_100)], close=True)
+        model.add_mtext(f"MẶT BẰNG TẦNG 2   {scale}    2层平面图   比例: 1/300",
+                        dxfattribs={"insert": (x+1000, 1000), "char_height": 100})
+        model.add_mtext("CHI TIẾT ĐƯỜNG ỐNG TL 1:25",
+                        dxfattribs={"insert": (x+2000, 20_000), "char_height": 100})
+    doc.saveas(path)
+    parsed = CadParserService().parse_dxf_file(path)
+    assert [sheet.scale_text for sheet in parsed.sheets] == ["1:300"] * 6
+    assert [sheet.scale_denominator for sheet in parsed.sheets] == [300] * 6
+    assert [sheet.detail_scale_denominators for sheet in parsed.sheets] == [[25]] * 6
+    assert all(check["paper_format"] == "A3" and check["error_pct"] <= 1.05
+               for check in parsed.stats["sheet_scales"])
+
+
+def test_circles_on_pipe_layers_do_not_add_to_route_length(tmp_path):
+    path = tmp_path / "circle.dxf"
+    make_sheet_fixture(path)
+    doc = ezdxf.readfile(path)
+    doc.modelspace().add_circle((3000, 4000), 1000, dxfattribs={"layer": "ME_PIPE"})
+    doc.saveas(path)
+    parsed = CadParserService().parse_dxf_file(path)
+    pipe, = parsed.polyline_aggregates
+    assert pipe.total_length_m == Decimal("28")
+    warning, = [w for w in parsed.warnings if w["code"] == "PIPE_CIRCLES_IGNORED"]
+    assert warning["severity"] == "info"
+    assert warning["layer"] == "ME_PIPE"
+    assert warning["value"]["count"] == 1
 
 
 def test_sheet_counts_exclude_detail_ignore_blocks_and_deduplicate(tmp_path):

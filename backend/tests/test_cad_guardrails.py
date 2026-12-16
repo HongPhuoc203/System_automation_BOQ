@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.v1.endpoints import boq, drawings
-from app.db.models import BoqItem, Drawing, EntityType, ExtractedEntity, Project, QuoteType
+from app.db.models import BoqItem, Drawing, EntityType, ExtractedEntity, NormCatalog, Project, QuoteType
 from app.db.session import get_async_db
 from app.services.cad_parser import CadParserService
 from app.services.dwg_converter import DwgConversionError
@@ -318,3 +318,84 @@ def test_final_export_requires_explicit_override_and_writes_audit(api, monkeypat
     assert event.confirmed_by == "QS test"
     assert event.warnings[0]["warnings"][0]["code"] == "DOMAIN_MISMATCH"
     db.commit.assert_awaited_once()
+
+
+@pytest.mark.parametrize("output_type", ["PRIVATE", "STATE"])
+def test_review_needed_rows_block_final_export_and_override_is_audited(api, monkeypatch, output_type):
+    client, db = api
+    drawing = drawing_row(units_confirmed=4, warnings=[{
+        "code": "LAYER_ZERO_OR_SUSPECT", "severity": "warning", "layer": "ME_WIRE",
+        "message": "Kiểm tra dây", "suggestion": "Mở bản vẽ",
+    }])
+    project = Project(id=drawing.project_id, code="CAD", quote_type=QuoteType(output_type), work_list=[])
+    item = boq_row(drawing)
+    approved = boq_row(drawing, is_approved=True)
+    monkeypatch.setattr(boq, "load_project_export_data",
+                        AsyncMock(return_value=(project, {drawing.id: drawing}, [item, approved])))
+    exporter = Mock(return_value=b"excel")
+    monkeypatch.setattr(boq.excel_exporter_service, "export_boq", exporter)
+
+    path = f"/projects/{project.id}/export?output_type={output_type}"
+    response = client.get(path)
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "CAD_REVIEW_PENDING"
+    assert detail["count"] == 1
+    assert detail["rows"][0]["id"] == str(item.id)
+    exporter.assert_not_called()
+
+    override = client.get(path, headers={"X-CAD-Warning-Override": "QS%20Phase%204C"})
+    assert override.status_code == 200
+    event = db.add.call_args.args[0]
+    assert event.confirmed_by == "QS Phase 4C"
+    assert event.warnings[0]["code"] == "CAD_REVIEW_PENDING"
+
+
+def test_s4c_inferred_floor_requires_sheet_confirmation_before_approval(api, tmp_path):
+    path = tmp_path / "unconfirmed-floor.dxf"
+    make_sheet_fixture(path)
+    doc = ezdxf.readfile(path)
+    for sheet_caption in doc.modelspace().query("MTEXT"):
+        x = sheet_caption.dxf.insert.x
+        if 18_000 < x < 36_000:
+            sheet_caption.text = "MẶT BẰNG CẤP NƯỚC"
+        elif x >= 36_000:
+            sheet_caption.text = "CHI TIẾT"
+    doc.saveas(path)
+    drawing = drawing_row(units_confirmed=4)
+    project = Project(id=drawing.project_id, quote_type=QuoteType.PRIVATE, province_code="79", pricing_date=date(2026, 12, 16))
+    parsed = CadParserService().parse_dxf_file(path, drawing_id=drawing.id,
+                                              block_rules={"SCOOTER": {"action": "ignore"}})
+    drawing.warnings = parsed.warnings
+    anchor, inferred = [sheet for sheet in parsed.sheets if sheet.included]
+    wc, = parsed.block_aggregates
+    assert wc.quantity_count == 9
+    item = boq_row(drawing, block_name="WC", layer_name=wc.layer_name, total_qty=Decimal(9),
+                   sheet_breakdown=wc.sheet_breakdown)
+
+    client, db = api
+    db.scalar.return_value = project
+    db.execute.return_value = Mock()
+    db.execute.return_value.scalars.return_value.all.return_value = [item]
+    db.execute.return_value.scalar_one_or_none.return_value = NormCatalog(
+        id=uuid4(), norm_code="E2E-WC", name="Thiết bị", unit="cái",
+        material_norms=[], labor_norms=[], machine_norms=[],
+    )
+    db.run_sync.side_effect = lambda op, **kwargs: op(None, **kwargs)
+    db.scalars.return_value = parsed.sheets
+    db.get.side_effect = lambda model, key, **kwargs: {Drawing: drawing, Project: project, BoqItem: item}.get(model)
+    approve = f"/boq/{item.id}/approve"
+    body = {"norm_code": "E2E-WC", "save_to_memory": False}
+    response = client.post(approve, json=body)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "CAD_SHEETS_UNCONFIRMED"
+    assert inferred.floor_inferred and not anchor.floor_inferred
+    assert any("xác nhận" in reason for reason in
+               client.get(f"/drawings/{drawing.id}/boq").json()[0]["cad_review_reasons"])
+
+    confirm = f"/drawings/{drawing.id}/sheets/confirm"
+    assert client.post(confirm, json={"sheet_id": str(inferred.id)}).status_code == 200
+    assert client.post(approve, json=body).status_code == 409
+    assert client.post(confirm, json={"all_included": True}).status_code == 200
+    assert client.post(approve, json=body).status_code == 200
+    assert item.total_qty == 9
