@@ -592,3 +592,45 @@ The existing 15% A-format tolerance and 20 mm fixture deduplication tolerance we
 
 - `e1793737c1dc2e703c12fb42ecd94d088522504e` — `test: reproduce Phase 4B live verification defects`
 - `9c3f5b65e33aaba665bf91b74f1231875d6e1e65` — `fix: guard CAD quote export and sheet takeoff`
+
+## Phase 5 — Live accuracy benchmark
+
+### Files and commands
+
+- `benchmarks/run.py` coordinates case selection, workbook verification, held-out commit checks, and report writing. `benchmarks/live.py` verifies the isolated database and application snapshot before running upload, calculation, unit confirmation, and BOQ retrieval.
+- `benchmarks/quote.py` reads legacy XLS and XLSX reference rows and applies the documented not-derivable rules. `benchmarks/report.py` scores quantities, coverage by lines and quote value, unmatched BOQ rows, warnings, and review counts.
+- `benchmarks/cases/{bn_nuoc,bn_dien,bg_cn1_2f,synthetic,heldout_template}/case.yaml` contain the committed cases and empty held-out template. `benchmarks/synthetic.py` generates a known drawing and quote, and `benchmarks/test_benchmark.py` checks quote verification, layer identity, and held-out integrity.
+- `benchmarks/README.md`, `benchmarks/requirements.txt`, `benchmarks/__init__.py`, and `benchmarks/.gitignore` document and package the benchmark. Detailed workbook-derived reports and the held-out attempt ledger are local ignored artifacts.
+
+Ran `python -m benchmarks.run --all` twice on `mande_e2e` at application commit `9c3f5b65e33aaba665bf91b74f1231875d6e1e65`. Both runs agreed on quantities, statuses, line and value coverage, sheet attributions, warnings, review counts, and quantities of unmatched BOQ rows. The order of some unmatched rows varied. The single-case `--case bn_nuoc` run repeated the BN NUOC result. `--split heldout` skipped the empty template. The isolated services were stopped after verification and their test data was retained. [Run summary](../benchmarks/reports/summary_20261216T071407586084Z.md), [repeatability output](../benchmarks/reports/phase5-repeatability.log)
+
+```text
+Ran 3 tests in 0.048s
+
+OK
+53 passed, 131 warnings in 19.30s
+tsc --noEmit exit: 0
+bg_cn1_2f repeatability PASS {'under': 1, 'over': 1, 'within_tolerance': 1, 'missing': 1} 52.887 s review 20
+bn_dien repeatability PASS {'missing': 2, 'exact': 1, 'under': 2} 15.909 s review 36
+bn_nuoc repeatability PASS {'exact': 3, 'missing': 1} 9.914 s review 28
+synthetic repeatability PASS {'exact': 1, 'under': 1, 'missing': 1} 1.093 s review 3
+```
+
+### Dev coverage
+
+| Case | Matched lines and value | Guessed not derivable lines and value | Unmatched lines and value |
+| --- | --- | --- | --- |
+| BN NUOC, scope-uncertain | 4/75 (5.33%) · 30.91% | 3/75 (4.00%) · 4.76% | 68/75 (90.67%) · 64.33% |
+| BN DIEN | 8/82 (9.76%) · 0.96% | 9/82 (10.98%) · 3.27% | 65/82 (79.27%) · 95.77% |
+| BG CN1-2F | 23/104 (22.12%) · 28.58% | 16/104 (15.38%) · 9.97% | 65/104 (62.50%) · 61.45% |
+
+A matched quote line has a BOQ row or sheet contribution even if its quantity is outside tolerance. The BN NUOC anchors matched 10 WC symbols, 7 basins, and 3 grab-rail shapes. The floor-drain candidate was missing. On BN DIEN the downlight proxy returned 28, the socket candidate 11 versus 41, and the selected switch sheets had zero counted in-scope switches after pipeline deduplication. The basement light proxy and nested tray length were missing. On BG the workshop plan assignments remain provisional, and the quote has two billable lines without a readable unit price. Value shares use the known pre-tax subtotal.
+
+The synthetic live case returned two exact WCs, 18 m on the 20 m pipe anchor, and a missing socket. Its three coverage buckets contained 2/5, 1/5, and 2/5 lines and 70.59%, 5.88%, and 23.53% of known quote value. It is reported separately from dev project results.
+
+### Limits and checkpoints
+
+The real cases use the Phase 4A DXF conversions and PRIVATE reference quotes. The benchmark did not exercise a real held-out project, live STATE pricing, or DWG conversion. The held-out manifest and cross-commit refusal were tested with a temporary ledger. The BN NUOC workbook says Villa Vườn Đào while the drawing says Toàn Cầu Plaza. Classification rules are guesses, and pooled rates for grouped quote rows estimate the value of quantity error without asserting a diameter or product price mix.
+
+- `fd8fe3fbaba9758094a8e10510bdf8699dc80a01` — `feat: add isolated CAD accuracy benchmarks`
+- `9390f0d9fa035f23e39adc344e0ed487c801d76b` — `fix: preserve exact CAD layer identity in benchmark`
