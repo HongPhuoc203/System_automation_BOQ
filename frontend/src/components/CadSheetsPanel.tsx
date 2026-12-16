@@ -175,6 +175,12 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
             </select>
             {rule.action === "map" && <input className={input} aria-label="Hạng mục BOQ" placeholder="Hạng mục BOQ"
               required value={rule.item_name ?? ""} onChange={(event) => setRule({ ...rule, item_name: event.target.value })} />}
+            <select className={input} aria-label="Loại thiết bị để gộp trùng" value={rule.device_class ?? ""}
+              onChange={(event) => setRule({ ...rule, device_class: (event.target.value || null) as CadBlockRule["device_class"] })}>
+              <option value="">Suy ra từ hạng mục BOQ</option><option value="switch">Công tắc</option>
+              <option value="socket">Ổ cắm</option><option value="lighting">Đèn</option><option value="tray">Máng cáp</option>
+              <option value="electrical">Điện</option><option value="plumbing">Cấp thoát nước</option><option value="hvac">Điều hòa</option>
+            </select>
             <label className="flex gap-1 text-xs"><input type="checkbox" checked={rule.deduplicate}
               onChange={(event) => setRule({ ...rule, deduplicate: event.target.checked })} />Gộp trùng cùng tầng</label>
             <button className={button} disabled={busy}>Lưu quy tắc</button>

@@ -242,6 +242,19 @@ export function BoqTable({
                             <li key={sheet.sheet_id}>
                               {sheet.label} · {formatQty(sheet.length_m ?? sheet.count ?? 0)} {sheet.length_m != null ? "m" : item.unit}
                               {!!sheet.saved_count && ` · gộp ${sheet.saved_count} vị trí trùng`}
+                              {!!sheet.dedup_decisions?.length && (
+                                <details>
+                                  <summary>Vị trí gộp trùng ({sheet.dedup_decisions.length})</summary>
+                                  {sheet.dedup_decisions.map((decision) => (
+                                    <div key={decision.source_handle}>
+                                      {decision.source_handle} → {decision.winner_sheet} ({decision.winner_handle}) · {({
+                                        discipline_match: "đúng bộ môn", no_matching_sheet: "thiếu tờ đúng bộ môn",
+                                        unknown_device_class: "chưa rõ loại thiết bị",
+                                      } as Record<string, string>)[decision.rule]}
+                                    </div>
+                                  ))}
+                                </details>
+                              )}
                             </li>
                           ))}
                         </ul>

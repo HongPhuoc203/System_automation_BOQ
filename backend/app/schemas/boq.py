@@ -141,6 +141,7 @@ class CadBlockRuleEdit(BaseModel):
     scope: Literal["project", "global"] = "project"
     action: Literal["default", "map", "ignore"] | None = None
     item_name: str | None = Field(default=None, max_length=250)
+    device_class: Literal["switch", "socket", "tray", "lighting", "plumbing", "hvac", "electrical"] | None = None
     deduplicate: bool = True
 
     @model_validator(mode="after")

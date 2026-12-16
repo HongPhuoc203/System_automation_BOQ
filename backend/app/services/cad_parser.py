@@ -479,6 +479,8 @@ class CadParserService:
             takeoff.infer_floors(((name.casefold(), sheet, point) for name, sheet, point, _ in candidates.values()),
                                  legacy=not detected)
         high_counts = {key: count for key, count in raw_counts.items() if count > 100 and rules.get(key, {}).get("action") != "map"}
+        dedup, dedup_warnings = takeoff.resolve_repeats({handle: candidate for handle, candidate in candidates.items()
+                                                       if candidate[0].casefold() not in high_counts})
         block_sheets = defaultdict(dict)
         route_sheets = defaultdict(dict)
         pipe_circles = defaultdict(int)
@@ -564,9 +566,11 @@ class CadParserService:
                     breakdown = block_sheets[layer_name, block_name].setdefault(str(sheet.id), {
                         "sheet_id": str(sheet.id), "label": sheet.label, "count": 0, "saved_count": 0,
                     })
-                    if rule.get("deduplicate", True) and takeoff.is_repeat(block_name, sheet, point):
-                        breakdown["saved_count"] += 1
-                        continue
+                    if decision := dedup.get(entity.dxf.handle):
+                        breakdown.setdefault("dedup_decisions", []).append(decision)
+                        if not decision["retained"]:
+                            breakdown["saved_count"] += 1
+                            continue
                     breakdown["count"] += 1
 
                 warning_detector.observe_insert(entity, layer_name, block_name)
@@ -775,6 +779,7 @@ class CadParserService:
 
         warnings = warning_detector.finish(empty=not block_aggregates and not polyline_aggregates)
         warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
+        warnings.extend(dedup_warnings)
         if not sheets:
             warnings.append(CadWarning(code="NO_SHEETS_DETECTED", severity="warning",
                                        message="Không tìm thấy khung tờ. Đã tính toàn bản vẽ, chưa gộp thiết bị trùng giữa các tờ.",

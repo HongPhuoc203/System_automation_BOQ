@@ -31,6 +31,12 @@ def sheet_region(row):
 
 
 def apply_sheet_breakdown(item: BoqItem, breakdown):
+    choices = [entry["dedup_decisions"] for entry in breakdown if entry.get("dedup_decisions")]
+    previous = [entry["dedup_decisions"] for entry in item.sheet_breakdown or [] if entry.get("dedup_decisions")]
+    if item.is_approved and choices != previous and not item.has_manual_quantity:
+        item.is_approved = False
+        item.approved_by = None
+        item.approved_at = None
     item.sheet_breakdown = breakdown
     item.sheet_id = UUID(breakdown[0]["sheet_id"]) if len(breakdown) == 1 else None
 

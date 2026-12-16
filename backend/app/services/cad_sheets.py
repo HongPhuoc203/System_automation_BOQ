@@ -374,6 +374,45 @@ def detect_sheets(doc, declared_scale, fonts, drawing_id=None):
     return sheets
 
 
+DISCIPLINES = {
+    "switch": r"CONG TAC|SWITCH(?:ES)?",
+    "socket": r"O CAM|SOCKETS?|RECEPTACLES?",
+    "tray": r"MANG CAP|THANG CAP|CABLE TRAYS?",
+    "lighting": r"CHIEU SANG|LIGHTING|LIGHTS?|LAMPS?|DEN|LED",
+    "plumbing": r"CAP NUOC|THOAT NUOC|VE SINH|PLUMBING|WATER|SANITARY|LAVABO|WC|BON CAU",
+    "hvac": r"HVAC|DIEU HOA|THONG GIO|ONG DONG|VRF|VRV|AHU|FCU",
+    "electrical": r"DIEN|ELECTRICAL|POWER|TU DIEN",
+}
+
+
+def disciplines(text):
+    normalized = re.sub(r"[_-]", " ", fold(text or ""))
+    return {name for name, pattern in DISCIPLINES.items() if re.search(rf"\b(?:{pattern})\b", normalized)}
+
+
+def block_discipline(rule):
+    if rule.get("device_class"):
+        return rule["device_class"]
+    hints = disciplines(rule.get("item_name")) if rule.get("action") == "map" else set()
+    if hints - {"electrical"}:
+        hints.discard("electrical")
+    return next(iter(hints)) if len(hints) == 1 else None
+
+
+def discipline_score(device_class, sheet):
+    tag = (sheet.discipline_guess or "").strip().lower()
+    specific = disciplines(sheet.caption) - {"electrical"}
+    # An edited specific tag is authoritative. Captions refine generic electrical tags.
+    if tag and tag != "electrical":
+        return 2 if device_class == tag else 0
+    if device_class in specific:
+        return 2
+    electrical_classes = {"switch", "socket", "tray", "lighting"}
+    if tag == "electrical" or specific & electrical_classes:
+        return 2 if device_class == "electrical" and not specific else int(device_class in electrical_classes | {"electrical"})
+    return int(tag == "" and not specific and device_class is not None)
+
+
 class SheetTakeoff:
     def __init__(self, sheets, scale, tolerance_m):
         self.sheets = sheets
@@ -435,9 +474,7 @@ class SheetTakeoff:
                     sheet.floor_guess = inferred
                     sheet.floor_inferred = True
 
-    def is_repeat(self, name, sheet, point):
-        if sheet is None or not sheet.floor_guess:
-            return False
+    def _placement_group(self, name, sheet, point):
         floor = fold(sheet.floor_guess).removeprefix("TANG ").removeprefix("FLOOR ")
         if floor.isdecimal():
             floor = str(int(floor))
@@ -446,15 +483,52 @@ class SheetTakeoff:
         t = self.tolerance
         tree, matches = self.positions[key], self.matches[key]
         for ordinal in sorted(tree.intersection((x-t, y-t, x+t, y+t))):
-            px, py, previous, seen = matches[ordinal]
+            px, py, seen = matches[ordinal]
             if sheet.id not in seen and math.hypot(px-x, py-y) <= t:
                 seen.add(sheet.id)
-                self.repetitions[name][previous.id] += 0
-                self.repetitions[name][sheet.id] += 1
-                return True
+                return key, ordinal
         tree.insert(len(matches), (x, y, x, y))
-        matches.append((x, y, sheet, {sheet.id}))
-        return False
+        matches.append((x, y, {sheet.id}))
+        return key, len(matches) - 1
+
+    def resolve_repeats(self, candidates):
+        groups = defaultdict(list)
+        for handle, (name, sheet, point, rule) in candidates.items():
+            if sheet is not None and sheet.floor_guess and rule.get("deduplicate", True):
+                group = self._placement_group(name, sheet, point)
+                groups[group].append((handle, name, sheet, rule))
+        decisions = {}
+        flagged = defaultdict(set)
+        for members in groups.values():
+            if len(members) == 1:
+                continue
+            device_class = block_discipline(members[0][3])
+            winner = max(members, key=lambda member: discipline_score(device_class, member[2]))
+            winner_handle, name, winner_sheet, _ = winner
+            score = discipline_score(device_class, winner_sheet)
+            if score == 2:
+                reason = "discipline_match"
+            elif device_class:
+                reason = "no_matching_sheet"
+            else:
+                reason = "unknown_device_class"
+            sources = [{"handle": handle, "sheet_id": str(sheet.id), "sheet": sheet.label}
+                       for handle, _, sheet, _ in members]
+            for handle, _, sheet, _ in members:
+                retained = handle == winner_handle
+                self.repetitions[name][sheet.id] += int(not retained)
+                decisions[handle] = {"source_handle": handle, "winner_handle": winner_handle,
+                                     "winner_sheet_id": str(winner_sheet.id), "winner_sheet": winner_sheet.label,
+                                     "device_class": device_class, "rule": reason, "retained": retained}
+                if retained:
+                    decisions[handle]["sources"] = sources
+            if reason != "discipline_match":
+                flagged[name].add(reason)
+        warnings = [CadWarning(code="CAD_DEDUP_DISCIPLINE_REVIEW", severity="warning", block=name,
+                               message=f"Cần rà soát tờ giữ lại của block {name}: chưa rõ loại thiết bị hoặc thiếu tờ đúng bộ môn.",
+                               suggestion="Xác nhận loại thiết bị và bộ môn của tờ, hoặc tắt gộp trùng cho block này.",
+                               value={"rules": sorted(reasons)}) for name, reasons in sorted(flagged.items())]
+        return decisions, warnings
 
     def warnings(self, insunits, confirmed):
         warnings = [CadWarning(code="REPEATED_ACROSS_SHEETS", severity="warning", block=name,

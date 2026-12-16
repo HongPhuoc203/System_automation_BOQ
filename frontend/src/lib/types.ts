@@ -121,6 +121,7 @@ export interface CadBlockRule {
   scope: "project" | "global";
   action: "default" | "map" | "ignore" | null;
   item_name: string | null;
+  device_class?: "switch" | "socket" | "tray" | "lighting" | "plumbing" | "hvac" | "electrical" | null;
   deduplicate: boolean;
 }
 
@@ -128,7 +129,9 @@ export interface BoqItemRead {
   id: string;
   drawing_id: string;
   sheet_id?: string | null;
-  sheet_breakdown?: { sheet_id: string; label: string; count?: number; saved_count?: number; length_m?: number }[] | null;
+  sheet_breakdown?: { sheet_id: string; label: string; count?: number; saved_count?: number; length_m?: number;
+    dedup_decisions?: { source_handle: string; winner_handle: string; winner_sheet: string;
+      device_class: string | null; rule: string; retained: boolean }[] }[] | null;
   system_category:
     | "LIGHTING"
     | "POWER_SOCKET"
