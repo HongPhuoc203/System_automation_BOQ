@@ -59,15 +59,17 @@ def quantities(drawings, selector):
                 sheet = by_sheet.get(part["sheet_id"])
                 if sheet is None or not sheet["included"]:
                     continue
+                fallback = (unit == "count" and sheet.get("type_guess") == "plan"
+                            and part.get("unclassified_plan_count") is not None)
                 if any(folded(sheet[key]) not in values for key, values in (
                     ("label", {folded(value) for value in filters.get("labels", [])}),
                     ("floor_guess", {folded(value) for value in filters.get("floors", [])}),
-                    ("discipline_guess", {folded(value) for value in filters.get("disciplines", [])}),
+                    ("discipline_guess", {folded(value) for value in filters.get("disciplines", [])} if not fallback else set()),
                 ) if values):
                     continue
-                if filters.get("caption_regex") and not re.search(filters["caption_regex"], folded(sheet["caption"])):
+                if not fallback and filters.get("caption_regex") and not re.search(filters["caption_regex"], folded(sheet["caption"])):
                     continue
-                raw = part.get("length_m" if unit == "m" else "count")
+                raw = part.get("unclassified_plan_count" if fallback else "length_m" if unit == "m" else "count")
                 if outline_width is not None:
                     group = next((group for group in part.get("outline_widths", []) if group["width_mm"] == outline_width), None)
                     if group is None or not group["retained_outline_count"]:

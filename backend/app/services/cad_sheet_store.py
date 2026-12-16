@@ -46,7 +46,11 @@ def apply_sheet_breakdown(item: BoqItem, breakdown):
     used_merged = any(entry.get("length_rule") == "merged" for entry in item.sheet_breakdown or [])
     outline = [entry for entry in breakdown if entry.get("outline_widths")]
     prior_outline = [entry for entry in item.sheet_breakdown or [] if entry.get("outline_widths")]
-    if item.is_approved and (choices != previous or use_merged != used_merged or outline != prior_outline) and not item.has_manual_quantity:
+    fallback = {entry["sheet_id"]: entry["unclassified_plan_count"] for entry in breakdown if "unclassified_plan_count" in entry}
+    prior_fallback = {entry["sheet_id"]: entry["unclassified_plan_count"] for entry in item.sheet_breakdown or []
+                      if "unclassified_plan_count" in entry}
+    changed = choices != previous or use_merged != used_merged or outline != prior_outline or fallback != prior_fallback
+    if item.is_approved and changed and not item.has_manual_quantity:
         item.is_approved = False
         item.approved_by = None
         item.approved_at = None

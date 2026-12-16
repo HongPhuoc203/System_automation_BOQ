@@ -409,7 +409,8 @@ class CadParserService:
         grouped by layer, attach ATTRIB/nearest text annotations via R-tree, and produce
         lightweight 2D JSON for frontend rendering.
         """
-        from app.services.cad_sheets import SheetTakeoff, caption_scale, detect_sheets, fold, is_title_insert, scale_denominator
+        from app.services.cad_sheets import (SheetTakeoff, block_discipline, caption_scale, detect_sheets, fold,
+                                              is_title_insert, scale_denominator)
         from app.services.cad_schedules import read_schedules
 
         path = Path(file_path)
@@ -492,8 +493,13 @@ class CadParserService:
             takeoff.infer_floors(((name.casefold(), sheet, point) for name, sheet, point, _ in candidates.values()),
                                  legacy=not detected)
         high_counts = {key: count for key, count in raw_counts.items() if count > 100 and rules.get(key, {}).get("action") != "map"}
+        plans = {sheet.id for sheet in takeoff.included if sheet.type_guess == "plan"}
+        unclassified = {name.casefold() for name, sheet, _, rule in candidates.values()
+                        if sheet is not None and sheet.id in plans and block_discipline(rule) is None} if len(plans) > 1 else set()
         dedup, dedup_warnings = takeoff.resolve_repeats({handle: candidate for handle, candidate in candidates.items()
-                                                       if candidate[0].casefold() not in high_counts})
+                                                       if candidate[0].casefold() not in high_counts and (
+                                                           candidate[0].casefold() not in unclassified
+                                                           or (candidate[1] is not None and candidate[1].id in plans))})
         block_sheets = defaultdict(dict)
         route_sheets = defaultdict(dict)
         route_parts = defaultdict(list)
@@ -577,16 +583,26 @@ class CadParserService:
                                       "y": round(y_m, 3), "attribs": attribs})
                 if (sheets and sheet is None) or block_name.casefold() in high_counts:
                     continue
+                fallback_plan = block_name.casefold() in unclassified
+                if fallback_plan and (sheet is None or sheet.id not in plans):
+                    continue
                 if sheet is not None:
                     breakdown = block_sheets[layer_name, block_name].setdefault(str(sheet.id), {
                         "sheet_id": str(sheet.id), "label": sheet.label, "count": 0, "saved_count": 0,
                     })
+                    if fallback_plan:
+                        breakdown.setdefault("unclassified_plan_rule", "included_plan_floor_dedup")
+                        breakdown.setdefault("unclassified_plan_count", 0)
+                        breakdown.setdefault("unclassified_retained_handles", [])
                     if decision := dedup.get(entity.dxf.handle):
                         breakdown.setdefault("dedup_decisions", []).append(decision)
                         if not decision["retained"]:
                             breakdown["saved_count"] += 1
                             continue
                     breakdown["count"] += 1
+                    if fallback_plan:
+                        breakdown["unclassified_plan_count"] += 1
+                        breakdown["unclassified_retained_handles"].append(entity.dxf.handle)
 
                 warning_detector.observe_insert(entity, layer_name, block_name)
                 placements.append((layer_name, block_name, Point(x_m, y_m)))
@@ -846,6 +862,13 @@ class CadParserService:
         warnings = warning_detector.finish(empty=not block_aggregates and not polyline_aggregates)
         warnings.extend(takeoff.warnings(insunits, confirmed_units is not None))
         warnings.extend(dedup_warnings)
+        for aggregate in block_aggregates:
+            if aggregate.block_name.casefold() in unclassified:
+                warnings.append(CadWarning(code="UNCLASSIFIED_PLAN_TAKEOFF", severity="warning", layer=aggregate.layer_name,
+                                           block=aggregate.block_name,
+                                           message=f"Block {aggregate.block_name} chưa phân loại. Đang dùng số vị trí đã gộp trùng trên các tờ mặt bằng được chọn.",
+                                           suggestion="Xác nhận loại thiết bị và kiểm tra các ký hiệu nền trước khi duyệt.",
+                                           value={"count": aggregate.quantity_count, "rule": "included_plan_floor_dedup"}))
         warnings.extend(route_warnings)
         warnings.extend(outline_warnings)
         schedules = read_schedules(msp, takeoff, style_fonts)

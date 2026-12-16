@@ -187,6 +187,7 @@ export interface BoqItemRead {
   sheet_id?: string | null;
   schedule_comparison?: CadScheduleComparison | null;
   sheet_breakdown?: { sheet_id: string; label: string; count?: number; saved_count?: number; length_m?: number;
+    unclassified_plan_count?: number; unclassified_retained_handles?: string[];
     raw_length_m?: number; merged_length_m?: number; overlapped_length_m?: number; length_rule?: "raw" | "merged" | "block_outline_area_width";
     outline_source_block?: string;
     outline_widths?: { width_mm: number; raw_outline_count: number; retained_outline_count: number; estimated_length_m: number;

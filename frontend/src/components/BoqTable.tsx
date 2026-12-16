@@ -234,6 +234,9 @@ export function BoqTable({
                             · {item.sheet_breakdown?.find((sheet) => sheet.outline_source_block)?.outline_source_block ?? item.block_name}
                           </span>
                         )}
+                        {item.sheet_breakdown?.some((sheet) => sheet.unclassified_plan_count != null) && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] text-amber-900">chưa phân loại</span>
+                        )}
                       </div>
                       <div className="mt-1 font-medium text-slate-900">{item.description}</div>
                       {!!item.sheet_breakdown?.length && (
@@ -242,6 +245,9 @@ export function BoqTable({
                             <li key={sheet.sheet_id}>
                               {sheet.label} · {formatQty(sheet.length_m ?? sheet.count ?? 0)} {sheet.length_m != null ? "m" : item.unit}
                               {!!sheet.saved_count && ` · gộp ${sheet.saved_count} vị trí trùng`}
+                              {sheet.unclassified_plan_count != null && <span title={sheet.unclassified_retained_handles?.join(", ")}>
+                                {` · giữ ${sheet.unclassified_plan_count} vị trí chưa phân loại`}
+                              </span>}
                               {sheet.outline_widths?.map((width) => (
                                 <details key={width.width_mm}>
                                   <summary>{width.width_mm} mm · ước tính {formatQty(width.estimated_length_m)} m · {width.retained_outline_count}/{width.raw_outline_count} đường viền</summary>
