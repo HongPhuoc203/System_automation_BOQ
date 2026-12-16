@@ -658,3 +658,98 @@ Ran 3 tests in 0.051s
 OK
 Report checks passed: quote buckets, evidence, ranking, 74 switch decisions, and 141 quantity records.
 ```
+
+## Phase 7 — Explainable CAD quantity rules
+
+### Files and migrations
+
+- `backend/app/services/cad_sheets.py`, `cad_parser.py`, `cad_sheet_store.py`, and `backend/app/schemas/boq.py` choose and explain the retained fixture placement. Project or global block rules can specify a device class. Recognizable mapped item descriptions and sheet captions refine generic electrical tags. Ambiguous devices or groups without a matching sheet keep a fallback placement and require review. Group membership and the 20 mm fixture tolerance are unchanged.
+- `backend/app/services/cad_route_overlap.py` measures collinear overlap per exact CAD layer and frame. `cad_parser.py` records raw, merged and overlapping metres with source handles. `backend/app/api/v1/endpoints/drawings.py`, `backend/app/workers/tasks.py`, and `backend/app/services/cad_confirmation.py` save the engineer’s choice, queue the recount and retain the project rule through unit confirmation. The default is raw length. The `CAD_ROUTE_OVERLAP_TOLERANCE_M` default is 0.001 m.
+- `backend/app/services/cad_schedules.py` reads aligned text cells and retains uncertain cells as raw evidence. `cad_schedule_reference.py`, `cad_warnings.py`, `calculator.py`, and `backend/app/api/v1/endpoints/boq.py` preserve the measured plan value, validate explicit links, check for stale sources and report deviations. `backend/app/core/config.py` defaults `CAD_SCHEDULE_DIFFERENCE_PCT` to 10. `backend/app/db/models.py` persists the choices, schedules and audit trail. A link is scoped to a BOQ row and a table from its drawing in the project. A schedule override requires compatible units and an unmodified machine quantity.
+- `frontend/src/components/CadSheetsPanel.tsx`, `BoqTable.tsx`, `CadSchedulesPanel.tsx`, `frontend/src/app/page.tsx`, `frontend/src/lib/api.ts`, and `types.ts` show the dedup decisions, raw and merged route quantities, schedule cells and explicit choices.
+- `backend/tests/test_cad_quantity_rules.py` covers discipline match and fallback, full and partial overlap, separated parallel routes, jittered and irregular tables, notes and a stale schedule choice. `backend/tests/test_cad_guardrails.py` models the persisted project and sheet records used by the worker and unit-confirmation path.
+
+Alembic `20261216_0008_route_overlap.py` adds `projects.cad_merged_route_layers` with an empty JSONB default and creates `cad_quantity_audits` with a project index. Downgrade removes the index, audit table and project column. `20261216_0009_cad_schedules.py` adds `cad_sheets.schedules` with an empty JSONB default and nullable `boq_items.cad_schedule_reference`. Downgrade removes both. Existing records need a recount to populate the new breakdowns. Before downgrading, unlink any applied schedule quantities, restore raw route choices and recount, then retain the audit records if needed. Schema downgrade alone leaves calculated BOQ totals in place.
+
+### Test-first results and benchmark runs
+
+```text
+Discipline fixtures before   3 failed, 19 warnings in 1.08s
+Discipline fixtures after    3 passed, 19 warnings in 1.40s
+Mechanism 1 full suite       56 passed, 143 warnings in 16.23s
+Overlap fixtures before      3 failed, 3 deselected, 19 warnings in 1.15s
+Mechanism 2 focused suite    6 passed, 43 warnings in 1.19s
+Mechanism 2 full suite       59 passed, 167 warnings in 25.97s
+Schedule fixtures before     4 failed, 6 deselected, 19 warnings in 1.25s
+Schedule fixtures after      4 passed, 6 deselected, 19 warnings in 1.13s
+Mechanism 3 full suite       63 passed, 179 warnings in 14.90s
+tsc --noEmit exit: 0
+All 16 anchor values/statuses and coverage buckets agree across the baseline and three checkpoints.
+```
+
+The pre-fix assertions reproduced the wrong retaining sheet and absent fallback evidence, missing route breakdown values, and missing schedule parse and selection fields. During Mechanism 2, the full suite exposed worker fixture mismatches, and TypeScript rejected spreading a `Set` at the repository’s compiler target. Both were corrected. The first overlap benchmark interrupted when the checkout changed, and the final committed snapshot completed all cases. The default application snapshots were `477198c`, `1d7e42d` with test checkpoint `9de4bfb`, and `7c42afe`. Every successful checkpoint ran `python -m benchmarks.run --all` against the isolated stack with the same real input file hashes. The synthetic generator embeds changing file metadata, and its quote values and benchmark results matched. [Baseline](../benchmarks/reports/summary_20261216T071407586084Z.md), [Mechanism 1](../benchmarks/reports/summary_20261216T143548416434Z.md), [Mechanism 2](../benchmarks/reports/summary_20261216T144421641647Z.md), [Mechanism 3](../benchmarks/reports/summary_20261216T145626389001Z.md), [automated comparison](../benchmarks/reports/phase7_benchmark_compare.log)
+
+| Dev case | Accurate quote value | Misquantified quote value | Known quote value matched, baseline → M1 → M2 → M3 |
+| --- | ---: | ---: | --- |
+| BN NUOC, scope-uncertain | 30.91% | 0.00% | 30.91% → 30.91% → 30.91% → 30.91% |
+| BN DIEN | 0.34% | 0.62% | 0.96% → 0.96% → 0.96% → 0.96% |
+| BG CN1-2F | 2.22% | 26.36% | 28.58% → 28.58% → 28.58% → 28.58% |
+| Synthetic self-test | 23.53% | 47.06% | 70.59% → 70.59% → 70.59% → 70.59% |
+
+| Case | Anchor | Reference | Baseline | M1 | M2 | M3 | Status in every default run |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| BN NUOC | WC symbols | 10 | 10 | 10 | 10 | 10 | exact |
+| BN NUOC | Basins | 7 | 7 | 7 | 7 | 7 | exact |
+| BN NUOC | Grab rails | 3 | 3 | 3 | 3 | 3 | exact |
+| BN NUOC | Floor drain | 3 | — | — | — | — | missing |
+| BN DIEN | Basement lights | 60 | — | — | — | — | missing |
+| BN DIEN | Round downlights | 28 | 28 | 28 | 28 | 28 | exact |
+| BN DIEN | Switches | 36 | 0 | 0 | 0 | 0 | under |
+| BN DIEN | Sockets | 41 | 11 | 11 | 11 | 11 | under |
+| BN DIEN | 50 mm tray, m | 1,190.14 | — | — | — | — | missing |
+| BG | Workshop 3 copper, m | 794 | 663.2976 | 663.2976 | 663.2976 | 663.2976 | under |
+| BG | Workshop 5 copper, m | 889 | 1,175.5477 | 1,175.5477 | 1,175.5477 | 1,175.5477 | over |
+| BG | Workshop 3 condensate, m | 576 | 586.6461 | 586.6461 | 586.6461 | 586.6461 | within tolerance |
+| BG | Workshop 5 condensate, m | 591 | — | — | — | — | missing |
+| Synthetic | WC | 2 | 2 | 2 | 2 | 2 | exact |
+| Synthetic | Pipe, m | 20 | 18 | 18 | 18 | 18 | under |
+| Synthetic | Socket | 4 | — | — | — | — | missing |
+
+### Isolated opt-in checks and limits
+
+The benchmark cases received no new mappings or choices. In a separate verification after the Mechanism 1 run, project-only switch classes read from the documented anchor selectors moved the 28 retained copies to the switch sheets. Six switch BOQ rows required review. [Switch recount](../benchmarks/reports/phase7_mechanism1_switch_recount.log)
+
+| BN DIEN sheet | Candidates | Default retained | Retained with project switch class |
+| --- | ---: | ---: | ---: |
+| S03 | 14 | 14 | 0 |
+| S05 | 14 | 0 | 14 |
+| S14 | 14 | 14 | 0 |
+| S15 | 18 | 6 | 6 |
+| S16 | 14 | 0 | 14 |
+
+The in-scope switch count moved from 0 to 28 against the provisional quote reference of 36. The unclassified default flagged the fallback for review and kept the original winner. The test used project scope. A global block rule or production equipment assignment was not exercised live.
+
+| BG workshop | Copper raw m | Copper merged m | Overlapped m | Drawing schedule m |
+| --- | ---: | ---: | ---: | ---: |
+| 3 | 663.2976 | 463.0679 | 200.2298 | 661 |
+| 5 | 1,175.5477 | 742.5975 | 432.9500 | 763 |
+
+Workshop 3 does have overlap, concentrated on S07. The opt-in worsens its agreement with the schedule from 2.30 m to 197.93 m absolute error. Workshop 5 moves from 412.55 m to 20.40 m absolute error. One project-layer choice applied to both workshops. The row ID survived, total horizontal copper changed from 1,838.8453 m to 1,205.6655 m, and the read-only audit query returned `route_length_rule|false|true|Phase 7 isolated verification`. The warning retained three sheet-level copper overlap records. Coincident traces may represent separate pipes. The app leaves whole-drawing measurements raw if no sheets were detected. [BG route recount](../benchmarks/reports/phase7_mechanism2_bg_recount.log)
+
+The persisted reader recovered **109/141** Phase 6 reference cells by exact handle and numeric value. All four BG grids passed, with **28/28, 26/26, 27/27 and 28/28**. The 21 BN DIEN and 11 BN NUOC reference quantity cells were all present as raw text. The irregular headers, merged columns and composite values remain review evidence. Raster tables, unframed text and numeric data without sufficient header or row evidence were outside the reader’s usable scope. The schedule panel supports explicit links within the active drawing. [Recovery by sheet and table](../benchmarks/reports/phase7_schedule_recovery.log)
+
+Chrome read the four BG tables and selected a deliberately mismatched 107.5 m test cell. Linking it kept the plan quantity. Applying it showed the 94.15% difference and required review. Unlinking restored the measured quantity. The three browser requests and their audit entries verified reference, application and unlink. A live stale-source edit and cross-drawing table matching were not exercised. [Browser output](../benchmarks/reports/phase7_browser.log)
+
+```text
+BOQ 1838.8453 → reference 1838.8453 → applied 107.5000 → restored 1838.8453 m.
+Measured horizontal 1838.8453; difference 94.15%; review true.
+Browser PUT statuses 200, 200, 200; uncaught exceptions 0.
+inside downgrade rollback test|20261216_0007|t
+mande_e2e|on|20261216_0009|t
+route_length_rule|1
+schedule_reference|3
+```
+
+Both downgrades ran in a transaction that rolled back after verifying revision `20261216_0007`. A subsequent read-only query confirmed the isolated database returned to `20261216_0009` with its audit data. The primary PostgreSQL container was offline, and the isolated stack was stopped without deleting data. BG live benchmark elapsed times were 60.218 s, 80.029 s and 84.955 s across the three checkpoints. These single runs included upload and API collection, so they do not isolate the reader or overlap performance. No real held-out project or STATE quote was run. [Migration and audit output](../benchmarks/reports/phase7_migration_and_audit.log)
+
+Local test checkpoints `9f91e86`, `0c0e3be` and `b6080e5` preceded implementation. The mechanism checkpoints are `477198c`, `6da435a` with worker/fixture follow-ups `1d7e42d` and `9de4bfb`, and `7c42afe`.
