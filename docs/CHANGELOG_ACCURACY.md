@@ -466,3 +466,84 @@ The per-layer before/after totals for `PRJ-BN-2026` remain unverified. The confi
 
 - `dc16d7e98f157ceca3bc0050ec2273bff0a4922d` — `test: reproduce BOQ accuracy regressions`
 - `ec05481750b531c774d3e6157a9124551e2aae64` — `fix: associate vertical drops and preserve BOQ recalculations`
+
+## Phase 4B — CAD sheet regions
+
+### Files changed
+
+- `backend/app/services/cad_sheets.py` adapts the sheet experiment's title, frame and caption detection and measures each included region.
+- `backend/app/services/cad_parser.py` clips routes, counts devices, applies block rules and records sheet breakdowns.
+- `backend/app/services/cad_warnings.py` replaces cluster-based unit and plan-view checks with the sheet checks.
+- `backend/app/services/cad_sheet_store.py` loads sheet edits and block rules and writes BOQ sheet references.
+- `backend/app/services/cad_confirmation.py` refreshes both route lengths and device counts after a unit change.
+- `backend/app/core/config.py` sets the configurable 20 mm deduplication tolerance.
+- `backend/app/db/models.py` defines sheets and extends BOQ and mapping memory.
+- `backend/app/schemas/boq.py` validates sheet edits and block rules and exposes BOQ breakdowns.
+- `backend/app/services/ai_mapper.py` and `backend/app/api/v1/endpoints/boq.py` keep CAD block rules separate from norm memory. The BOQ API also filters excluded rows and blocks export during a pending recount.
+- `backend/app/api/v1/endpoints/drawings.py` exposes sheet editing, recounting and scoped block rules.
+- `backend/app/api/v1/endpoints/work_lists.py` excludes out-of-scope rows from the drawing takeoff used in work lists.
+- `backend/app/workers/tasks.py` persists detected sheets and preserves existing BOQ rows and manual edits through recounts.
+- `backend/alembic/versions/20261216_0006_sheet_regions.py` supplies upgrade and downgrade.
+- `frontend/src/components/CadSheetsPanel.tsx` adds sheet editing and block rules. `frontend/src/components/CadCanvasViewer.tsx` adds sheet zoom.
+- `frontend/src/components/BoqTable.tsx` lists contributing sheets and their counts or lengths.
+- `frontend/src/app/page.tsx` connects the panel to the drawing and BOQ view.
+- `frontend/src/lib/api.ts` and `frontend/src/lib/types.ts` add the sheet and rule endpoints and types.
+- `backend/tests/sheet_fixture.py` generates the synthetic drawing. `backend/tests/test_sheet_regions.py` covers the synthetic and BN NUOC cases. `backend/pytest.ini` registers `real_data`.
+- `backend/tests/test_cad_guardrails.py` switches the old cluster expectations to frame and unit confirmation behavior and covers a device-count change after unit confirmation.
+- `docs/CHANGELOG_ACCURACY.md` records this phase.
+
+### Tests and real drawings
+
+The test-first run reproduced the missing sheets and the whole-DXF count of 40 WC symbols. The separate unit-confirmation test reproduced a saved quantity of 9 when the sheet breakdown already showed 18. The final pytest run includes the local BN NUOC file.
+
+```text
+======================= 2 failed, 11 warnings in 5.25s =======================
+1 failed, 19 warnings in 8.70s
+1 passed, 19 warnings in 10.74s
+46 passed, 109 warnings in 20.58s
+1 passed, 45 deselected, 13 warnings in 16.64s
+tsc --noEmit exit: 0
+```
+
+The synthetic drawing counts 9 of 36 repeated WCs over four plan sheets, records 27 suppressed placements, excludes the detail sheet and clips the included pipe runs to 28 m. The marked regression uses the BN NUOC expectations from the Phase 4A report. Two paired rail shapes come from one top-level `LONG - PVT` block and one shape comes from `TAY VIN INOX KTKTKT`. These checks represent one project.
+
+```text
+BN NUOC: WC=10, basins=7, grab rails=3.
+BN DIEN scooter: review warning raw_count=990, counted=0.
+```
+
+### Migration plan
+
+Revision `20261216_0006` follows `20261215_0005`. The upgrade creates `cad_sheets`, extends BOQ rows with a nullable sheet link and breakdown, and adds a scoped uniqueness check for block rules in `MappingMemory`. Existing drawings and BOQ rows start with empty sheet data. Recount existing drawings individually from the Sheets panel.
+
+Generate the SQL for review from `backend` using the following offline commands. The shared database was left untouched.
+
+```powershell
+..\.venv\Scripts\python.exe -m alembic upgrade 20261215_0005:20261216_0006 --sql
+..\.venv\Scripts\python.exe -m alembic downgrade 20261216_0006:20261215_0005 --sql
+```
+
+The downgrade removes sheets, breakdowns and CAD block rules and restores BOQ descriptions overridden by those rules. Take a snapshot before upgrade if a later rollback must recover pre-Phase 4B quantities. Downgrading the schema keeps the recalculated quantities and makes previously hidden BOQ rows visible to older code.
+
+```text
+postgres (PostgreSQL) 16.16
+Phase 4B upgrade applied to the isolated database.
+Worker and API stored five sheets, nine WCs, 28 m of pipe, and the project rule beat the global rule.
+Editing sheet inclusion recounted 28 m to 7 m, blocked stale export, and retained BOQ IDs through exclusion and reinclusion.
+Unit confirmation retained the sheet breakdown. Changing the project rule restored the original BOQ description.
+Phase 4B downgrade removed sheet schema and block rules and retained the BOQ rows.
+Isolated PostgreSQL instance stopped.
+```
+
+### Assumptions and limits
+
+- Detection supports axis-aligned model-space frames. When frames are present, the smallest covering frame owns overlapping geometry and only included sheets contribute quantities. Drawings with no detected frames retain the previous whole-drawing takeoff and unit-confirmation workflow.
+- Deduplication runs within one drawing and compares the same block name and frame-relative position on the same floor and workshop. A unique repeated pattern can supply an unconfirmed floor guess when it matches at least three and at least half the placements in an anchored sheet. Check the floor guesses before signing off. A per-block rule can disable deduplication.
+- An explicit block mapping supplies the BOQ item description. Norm and price still use the existing pricing workflow. Scoped rule changes take effect when the drawing is recounted. Blocks with more than 100 eligible placements need an explicit mapping before they contribute a quantity.
+- A numeric caption scale compares the implied paper frame size against A0–A5 with 15% tolerance. Without a numeric scale, the existing unit-confirmation gate applies. Unit selection stays explicit.
+- Browser interaction was not exercised. The worker and API rehearsal used an isolated database with the queue and object storage stubbed. The shared database and the remaining project drawings were not tested. The BN NUOC comparison verifies the documented symbol families, with the grab-rail interpretation still provisional.
+
+### Local checkpoints
+
+- `c090aac64047d4c0187742c0d18ae864801ea856` — `test: reproduce repeated CAD fixture counts across sheets`
+- `0b0d87966df39031fdfd13cfe0bf79542a555038` — `fix: calculate CAD takeoff by editable sheet region`

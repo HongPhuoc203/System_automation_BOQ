@@ -66,11 +66,6 @@ def area(bounds):
     return w * h
 
 
-def point_distance(point, bounds):
-    x, y = point
-    return math.hypot(max(bounds[0] - x, x - bounds[2], 0), max(bounds[1] - y, y - bounds[3], 0))
-
-
 def intersection_area(a, b):
     return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
 
@@ -85,22 +80,18 @@ class Caption:
     text: str
     point: tuple
     height: float
-    source: str
-    kind: str
     layer: str
 
 
 @dataclass
 class Region:
     bounds: tuple
-    method: str
     source: str
-    layout: str
     priority: int
     captions: list = field(default_factory=list)
 
 
-def text_labels(entity, matrix, scale, fonts, path, inherited="0", stack=()):
+def text_labels(entity, matrix, fonts, inherited="0", stack=()):
     kind = entity.dxftype()
     layer = layer_name(entity)
     layer = inherited if layer == "0" else layer
@@ -122,21 +113,20 @@ def text_labels(entity, matrix, scale, fonts, path, inherited="0", stack=()):
         value = decode_vietnamese_cad_text(raw, font).strip()
         if value:
             position = matrix.transform(anchor)
-            points = position.x * scale, position.y * scale
-            visual_height = matrix.transform_direction(Vec3(0, height, 0)).magnitude * scale
+            points = position.x, position.y
+            visual_height = matrix.transform_direction(Vec3(0, height, 0)).magnitude
             if all(map(math.isfinite, points)):
-                yield Caption(value, points, visual_height, path, kind, layer)
+                yield Caption(value, points, visual_height, layer)
     elif kind == "INSERT":
         name = entity.dxf.name
         block = entity.block()
         if name in stack:
             return
         references = entity.multi_insert() if entity.mcount > 1 else (entity,)
-        for number, insert in enumerate(references, 1):
-            trace = f"{path}/{sanitize_utf8_text(name)}[{number}]"
+        for insert in references:
             attached = {attrib.dxf.tag.casefold() for attrib in insert.attribs}
             for attrib in insert.attribs:
-                yield from text_labels(attrib, matrix, scale, fonts, trace, layer, stack)
+                yield from text_labels(attrib, matrix, fonts, layer, stack)
             if block is None:
                 continue
             transform = insert.matrix44() @ matrix
@@ -146,10 +136,10 @@ def text_labels(entity, matrix, scale, fonts, path, inherited="0", stack=()):
                 ):
                     continue
                 if child.dxftype() in TEXT | {"INSERT"}:
-                    yield from text_labels(child, transform, scale, fonts, trace, layer, (*stack, name))
+                    yield from text_labels(child, transform, fonts, layer, (*stack, name))
 
 
-def rectangle(entity, scale):
+def rectangle(entity):
     if entity.dxftype() == "LWPOLYLINE":
         points = list(entity.vertices_in_wcs())
         closed = entity.closed
@@ -168,7 +158,7 @@ def rectangle(entity, scale):
         closed = True
     if len(points) != 4 or not closed:
         return None
-    xs, ys = [p.x * scale for p in points], [p.y * scale for p in points]
+    xs, ys = [p.x for p in points], [p.y for p in points]
     bounds = min(xs), min(ys), max(xs), max(ys)
     w, h = size(bounds)
     eps = min(w, h) * 0.006
@@ -180,7 +170,7 @@ def rectangle(entity, scale):
     return None
 
 
-def line_frames(rows, layout, minimum):
+def line_frames(rows, minimum):
     """Join the four separate straight edges used by some frame layers."""
     horizontals = defaultdict(list)
     verticals = defaultdict(list)
@@ -202,7 +192,7 @@ def line_frames(rows, layout, minimum):
             left = next((handle for x, handle in sides if abs(x - a) <= 0.015), None)
             right = next((handle for x, handle in sides if abs(x - c) <= 0.015), None)
             if left and right:
-                yield Region(bounds, "Four LINE frame edges", "/".join((h1, h2, left, right)), layout, 2)
+                yield Region(bounds, "/".join((h1, h2, left, right)), 2)
 
 
 @dataclass(slots=True)
@@ -255,28 +245,28 @@ def detect_sheets(doc, declared_scale, fonts, drawing_id=None):
         titled = kind == "INSERT" and is_title_insert(str(entity.dxf.name))
         if kind in TEXT or titled:
             try:
-                labels.extend(text_labels(entity, identity, 1.0, fonts, handle))
+                labels.extend(text_labels(entity, identity, fonts))
             except (ValueError, ArithmeticError, ezdxf.DXFError):
                 pass
         if kind in POLYLINES:
-            shape = rectangle(entity, 1.0)
+            shape = rectangle(entity)
             declared = FRAME_LAYER.search(fold(layer))
             if shape and sheet_ratio(shape):
-                frames.append(Region(shape, "rectangle", handle, "Model", 2 if declared else 1))
+                frames.append(Region(shape, handle, 2 if declared else 1))
         elif titled:
             shape = extent2d(bbox.extents([entity], fast=True), 1.0)
             if shape and sheet_ratio(shape):
-                frames.append(Region(shape, "title insert", handle, "Model", 3))
+                frames.append(Region(shape, handle, 3))
         elif kind == "LINE" and FRAME_LAYER.search(fold(layer)):
             bounds = extent2d(bbox.extents([entity], fast=True), declared_scale)
             if bounds:
                 edge_rows.append((entity, bounds))
 
-    for frame in line_frames(edge_rows, "Model", 2.0):
+    for frame in line_frames(edge_rows, 2.0):
         frame.bounds = tuple(value / declared_scale for value in frame.bounds)
         frames.append(frame)
-    titles = STRtree([Point(*label.point) for label in labels if _classify(fold(label.text)) != "unknown"])
-    frames = [frame for frame in frames if frame.priority > 1 or len(titles.query(box(*frame.bounds), predicate="intersects"))]
+    caption_points = STRtree([Point(*label.point) for label in labels if _classify(fold(label.text)) != "unknown"])
+    frames = [frame for frame in frames if frame.priority > 1 or len(caption_points.query(box(*frame.bounds), predicate="intersects"))]
     frames.sort(key=lambda frame: (-frame.priority, -area(frame.bounds), frame.source))
     unique = []
     for frame in frames:
