@@ -62,6 +62,11 @@ def fold(text):
     return " ".join("".join(c for c in text if not unicodedata.combining(c)).split())
 
 
+def floor_key(text):
+    floor = fold(text or "").removeprefix("TANG ").removeprefix("FLOOR ")
+    return str(int(floor)) if floor.isdecimal() else floor
+
+
 def layer_name(entity):
     return sanitize_utf8_text(str(entity.dxf.get("layer", "0")))
 
@@ -480,10 +485,7 @@ class SheetTakeoff:
                     sheet.floor_inferred = True
 
     def _placement_group(self, name, sheet, point):
-        floor = fold(sheet.floor_guess).removeprefix("TANG ").removeprefix("FLOOR ")
-        if floor.isdecimal():
-            floor = str(int(floor))
-        key = (fold(sheet.workshop_guess or ""), floor, name.casefold())
+        key = (fold(sheet.workshop_guess or ""), floor_key(sheet.floor_guess), name.casefold())
         x, y = self.relative(sheet, point)
         t = self.tolerance
         tree, matches = self.positions[key], self.matches[key]

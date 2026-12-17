@@ -168,6 +168,16 @@ def cell(value):
     return str(value or "").replace("|", r"\|").replace("\n", " ")
 
 
+def runtime_lines(data):
+    if not data.get("git_head"):
+        return []
+    lines = [f"Application commit `{data['application_commit']}` · checkout `{data['git_head']}`.", ""]
+    lines.extend(f"- {service} · `{image}`" for service, image in data.get("runtime_images", {}).items())
+    if data.get("runtime_images"):
+        lines.append("")
+    return lines
+
+
 def markdown(result):
     lines = [f"# {result['case_id']} · {result['split'].upper()}", ""]
     lines += [f"Benchmark mode **{result.get('benchmark_mode', 'auto').upper()}**.", ""]
@@ -191,8 +201,9 @@ def markdown(result):
     if accuracy := result.get("value_accuracy"):
         lines += [f"Accurate known quote value **{fmt(accuracy['accurate_value_pct'])}%**. "
                   f"Estimated absolute anchor error **{fmt(accuracy['estimated_anchor_error_vnd'], 0)} VND**.", ""]
+    lines.extend(runtime_lines(result))
     lines += [
-        f"Application commit `{result['application_commit']}` · checkout `{result['git_head']}` · {result['mode']}",
+        f"Project mode `{result['mode']}`.",
         f"Live processing and collection took {result['seconds']:.3f} s. {result['review_rows']} BOQ rows require review.", "",
         "| Anchor | Quote rows | Confidence | Expected | System | Abs. error | Error % | Status | Quote value (VND) | Abs. VND error at quote rate | Sheets |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |",
@@ -241,10 +252,11 @@ def markdown(result):
     return "\n".join(lines) + "\n"
 
 
-def summary(results, skipped, benchmark_mode="auto"):
+def summary(results, skipped, benchmark_mode="auto", runtime=None):
     lines = [f"# Accuracy benchmark summary · {benchmark_mode.upper()}", ""]
     if benchmark_mode == "assisted":
         lines += ["**Dev data, expert-assisted, not a generalisation estimate.**", ""]
+    lines.extend(runtime_lines(runtime or {}))
     for key, title in (("dev", "Dev"), ("heldout", "HELD-OUT"), ("self_test", "Self-test")):
         lines.extend([f"## {title}", ""])
         entries = [r for r in results if ("self_test" if r.get("self_test") else r["split"]) == key]

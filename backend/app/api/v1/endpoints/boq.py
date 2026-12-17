@@ -26,12 +26,13 @@ from app.db.models import (
     QuoteType,
 )
 from app.db.session import get_async_db
-from app.schemas.boq import ApproveBoqRequest, BoqItemRead, BoqItemUpdate, CadScheduleSelection, CommercialQuoteOptions
+from app.schemas.boq import ApproveBoqRequest, BoqItemRead, BoqItemUpdate, CadScheduleSelection, CommercialQuoteOptions, ProjectRepeatReview
 from app.services.cad_schedule_reference import schedule_comparison, schedule_reference, schedule_review_reason
 from app.services.cad_sheet_store import sheet_query, unconfirmed_repeat_labels
-from app.services.cad_warnings import warning_applies
+from app.services.cad_warnings import project_domain_warning, warning_applies
 from app.services.calculator import BoqCalculatorService, QuantityCalcResult
 from app.services.excel_exporter import excel_exporter_service
+from app.services.project_cad import load_project_cad
 from app.services.units import cad_quantity_unit, is_compatible_cad_unit, norm_quantity_divisor
 from app.services.work_list import project_quote_rows, row_role
 
@@ -70,6 +71,9 @@ def sheet_review_message(labels):
 
 def boq_with_cad_review(item: BoqItem, drawing: Drawing | None, sheets=()) -> BoqItemRead:
     output = BoqItemRead.model_validate(item)
+    if item.sheet_breakdown:
+        output.sheet_breakdown = [{key: value for key, value in part.items() if key != "count_positions_m"}
+                                  for part in item.sheet_breakdown]
     if drawing is None:
         return output
     comparison = schedule_comparison(item)
@@ -97,13 +101,72 @@ async def get_drawing_boq(drawing_id: UUID, db: AsyncSession = Depends(get_async
     if drawing is None:
         raise HTTPException(status_code=404, detail="Drawing not found.")
 
-    result = await db.execute(
-        select(BoqItem)
-        .where(BoqItem.drawing_id == drawing_id, BoqItem.sheet_excluded.is_(False))
-        .order_by(BoqItem.system_category, BoqItem.layer_name)
-    )
-    sheets = await load_review_sheets(db, drawing)
-    return [boq_with_cad_review(item, drawing, sheets) for item in result.scalars().all()]
+    project = await db.get(Project, drawing.project_id)
+    drawings, items, reductions, reviews = await load_project_cad(db, project)
+    return await project_boq_views(db, drawings, [item for item in items if item.drawing_id == drawing_id], reductions, reviews)
+
+
+async def project_boq_views(db, drawings, items, reductions, reviews):
+    reasons = {}
+    for review in reviews:
+        message = (f"Cần rà soát block {review['block']} lặp giữa các bản vẽ."
+                   if review["code"] == "REPEATED_ACROSS_DRAWINGS"
+                   else f"Cần tính lại các bản vẽ chứa block {review['block']} để đối chiếu vị trí.")
+        for member in review["members"]:
+            for row_id in member["row_ids"]:
+                reasons.setdefault(row_id, []).append(message)
+    sheets = {}
+    output = []
+    for item in items:
+        drawing = drawings[item.drawing_id]
+        if drawing.id not in sheets:
+            sheets[drawing.id] = await load_review_sheets(db, drawing)
+        view = boq_with_cad_review(item, drawing, sheets[drawing.id])
+        view.project_suppressions = reductions.get(item.id, [])
+        if str(item.id) in reasons:
+            view.cad_review_required = True
+            view.cad_review_reasons += reasons[str(item.id)]
+            view.is_approved, view.approved_by = False, None
+        output.append(view)
+    return output
+
+
+@router.get("/projects/{project_id}/boq", response_model=list[BoqItemRead])
+async def get_project_boq(project_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "Project not found.")
+    drawings, items, reductions, reviews = await load_project_cad(db, project)
+    return await project_boq_views(db, drawings, items, reductions, reviews)
+
+
+@router.get("/projects/{project_id}/cad-review")
+async def get_project_cad_review(project_id: UUID, db: AsyncSession = Depends(get_async_db)):
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "Project not found.")
+    drawings, _, _, reviews = await load_project_cad(db, project)
+    return {"repeats": reviews, "domain_warning": project_domain_warning(drawings.values())}
+
+
+@router.post("/projects/{project_id}/cad-repeat-review", status_code=204)
+async def review_project_repeat(project_id: UUID, payload: ProjectRepeatReview, db: AsyncSession = Depends(get_async_db)):
+    project = await db.get(Project, project_id, with_for_update=True)
+    if project is None:
+        raise HTTPException(404, "Project not found.")
+    _, _, _, reviews = await load_project_cad(db, project)
+    review = next((entry for entry in reviews if entry.get("id") == payload.review_id), None)
+    keep = str(payload.keep)
+    decisions = project.cad_repeat_decisions or {}
+    if review is None and decisions.get(payload.review_id) == keep:
+        return Response(status_code=204)
+    if review is None or (keep != "keep_both" and not any(member["drawing_id"] == keep for member in review["members"])):
+        raise HTTPException(409, "Kết quả đối chiếu đã thay đổi. Tải lại trước khi xác nhận.")
+    project.cad_repeat_decisions = {**decisions, payload.review_id: keep}
+    db.add(CadQuantityAudit(project_id=project_id, action="cross_drawing_repeat", confirmed_by=payload.confirmed_by.strip(),
+                            details={"review": review, "keep": keep}))
+    await db.commit()
+    return Response(status_code=204)
 
 
 @router.put("/boq/{boq_item_id}/cad-schedule", response_model=BoqItemRead)
@@ -420,6 +483,8 @@ async def cad_export_override(db, project_id: UUID, drawings: dict, items: list[
         errors = [warning for warning in drawing.warnings or [] if warning["severity"] == "error"]
         if errors:
             blocking.append({"drawing_id": str(drawing.id), "filename": drawing.filename, "warnings": errors})
+    if kind != "drawing_excel" and (warning := project_domain_warning(drawings.values())):
+        blocking.append({"project_id": str(project_id), "filename": "Toàn dự án", "warnings": [warning]})
     pending = []
     count = 0
     sheets_by_drawing = {}
@@ -468,6 +533,12 @@ async def record_cad_export_override(db: AsyncSession, event: CadExportOverride 
         await db.commit()
 
 
+def require_project_repeat_review(reviews):
+    if reviews:
+        raise HTTPException(409, {"code": "CAD_PROJECT_REVIEW_PENDING", "repeats": reviews,
+                                  "message": "Cần rà soát khối lượng trùng giữa các bản vẽ trước khi xuất báo giá."})
+
+
 @router.get("/drawings/{drawing_id}/export-excel")
 async def export_drawing_excel(
     drawing_id: UUID,
@@ -482,13 +553,11 @@ async def export_drawing_excel(
     if drawing is None:
         raise HTTPException(status_code=404, detail="Drawing not found.")
 
-    project = await db.get(Project, drawing.project_id)
-    items_res = await db.execute(
-        select(BoqItem)
-        .where(BoqItem.drawing_id == drawing_id, BoqItem.sheet_excluded.is_(False))
-        .order_by(BoqItem.system_category, BoqItem.layer_name)
-    )
-    items = list(items_res.scalars().all())
+    project = await db.get(Project, drawing.project_id, with_for_update=True)
+    _, project_items, reductions, reviews = await load_project_cad(db, project)
+    require_project_repeat_review([review for review in reviews if any(member["drawing_id"] == str(drawing_id)
+                                                                       for member in review["members"])])
+    items = [item for item in project_items if item.drawing_id == drawing_id and (item.id not in reductions or item.total_qty)]
     event = await cad_export_override(db, project.id, {drawing.id: drawing}, items, "drawing_excel", cad_confirmation)
 
     resolved_type = output_type or project.quote_type
@@ -571,23 +640,14 @@ async def export_commercial_quote(
 
 
 async def load_project_export_data(project_id: UUID, db: AsyncSession):
-    project = await db.get(Project, project_id)
+    project = await db.get(Project, project_id, with_for_update=True)
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found.")
 
-    drawings_res = await db.execute(select(Drawing).where(Drawing.project_id == project_id))
-    drawings = list(drawings_res.scalars().all())
-    drawings_by_id = {d.id: d for d in drawings}
-
-    items: list[BoqItem] = []
-    if drawings:
-        items_res = await db.execute(
-            select(BoqItem)
-            .where(BoqItem.drawing_id.in_(list(drawings_by_id.keys())), BoqItem.sheet_excluded.is_(False))
-            .order_by(BoqItem.system_category, BoqItem.layer_name)
-        )
-        items = list(items_res.scalars().all())
-
+    drawings_by_id, items, reductions, reviews = await load_project_cad(db, project)
+    require_project_repeat_review(reviews)
+    if not project.work_list:
+        items = [item for item in items if item.id not in reductions or item.total_qty]
     return project, drawings_by_id, items
 
 

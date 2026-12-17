@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listCadSchedules, saveCadScheduleSelection } from "@/lib/api";
 import type { BoqItemRead, CadSchedule, CadScheduleCell, DrawingStatusRead } from "@/lib/types";
 
@@ -20,10 +20,13 @@ export function CadSchedulesPanel({ drawing, selected, onSaved, trackSave }: {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const ready = drawing.status === "CALCULATED" && !!selected && !busy;
+  const request = useRef<{ key: string; promise: Promise<CadSchedule[]> }>();
 
   useEffect(() => {
     let active = true;
-    listCadSchedules(drawing.id).then((next) => { if (active) setTables(next); })
+    const key = `${drawing.id}:${drawing.status}`;
+    if (request.current?.key !== key) request.current = { key, promise: listCadSchedules(drawing.id) };
+    request.current.promise.then((next) => { if (active) setTables(next); })
       .catch((error: unknown) => { if (active) setMessage(String(error)); });
     return () => { active = false; };
   }, [drawing.id, drawing.status]);

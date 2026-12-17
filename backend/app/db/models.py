@@ -27,6 +27,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.config import settings
 from app.db.base import Base
+from app.services.cad_discipline import guess_discipline
 
 
 class TimestampMixin:
@@ -117,6 +118,7 @@ class Project(TimestampMixin, Base):
 
     work_list: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(JSONB, nullable=True)
     cad_merged_route_layers: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    cad_repeat_decisions: Mapped[Optional[dict[str, str]]] = mapped_column(JSONB)
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
@@ -202,6 +204,7 @@ class Drawing(TimestampMixin, Base):
     # CAD unit metadata & manual elevation overrides
     insunits: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     units_confirmed: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    discipline_override: Mapped[Optional[str]] = mapped_column(String(12))
     unit_scale_to_m: Mapped[Decimal] = mapped_column(
         Numeric(12, 6), nullable=False, default=Decimal("0.001000")
     )
@@ -214,6 +217,14 @@ class Drawing(TimestampMixin, Base):
         JSONB, nullable=False, default=dict
     )
     warnings: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+
+    @property
+    def discipline(self) -> str:
+        return self.discipline_override or guess_discipline(self.filename, self.parse_summary)
+
+    @property
+    def discipline_confirmed(self) -> bool:
+        return self.discipline_override is not None
 
     project: Mapped["Project"] = relationship(back_populates="drawings")
     extracted_entities: Mapped[list["ExtractedEntity"]] = relationship(

@@ -55,7 +55,7 @@ def apply_sheet_breakdown(item: BoqItem, breakdown):
         item.approved_by = None
         item.approved_at = None
     item.sheet_breakdown = breakdown
-    item.sheet_id = UUID(breakdown[0]["sheet_id"]) if len(breakdown) == 1 else None
+    item.sheet_id = UUID(breakdown[0]["sheet_id"]) if len(breakdown) == 1 and breakdown[0]["sheet_id"] else None
 
 
 def refresh_stored_sheet_metadata(stored_sheets, parsed_sheets):

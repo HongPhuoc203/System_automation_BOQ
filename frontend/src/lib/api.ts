@@ -8,6 +8,7 @@ import type {
   BoqItemRead,
   BoqItemUpdate,
   CadUnit,
+  DrawingDiscipline,
   DrawingStatusRead,
   ElevationConfigUpdate,
   HistoricalQuoteRead,
@@ -16,6 +17,7 @@ import type {
   NormCatalogRead,
   ParsePreviewResult,
   ProjectCreate,
+  ProjectCadReview,
   ProjectModeUpdate,
   ProjectRead,
   QuoteType,
@@ -24,6 +26,23 @@ import type {
 } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
+
+export function updateDrawingDiscipline(drawingId: string, discipline: DrawingDiscipline | null) {
+  return requestJson<DrawingStatusRead>(`/drawings/${drawingId}/discipline`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ discipline }),
+  });
+}
+
+export function getProjectCadReview(projectId: string) {
+  return requestJson<ProjectCadReview>(`/projects/${projectId}/cad-review`);
+}
+
+export function saveProjectCadReview(projectId: string, reviewId: string, keep: string, engineer: string) {
+  return requestJson<void>(`/projects/${projectId}/cad-repeat-review`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ review_id: reviewId, keep, confirmed_by: engineer }),
+  });
+}
 
 export function listCadSheets(drawingId: string) {
   return requestJson<CadSheet[]>(`/drawings/${drawingId}/sheets`);

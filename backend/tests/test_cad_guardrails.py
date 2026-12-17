@@ -280,13 +280,14 @@ def test_confirming_sheet_units_refreshes_deduplicated_device_counts(api, monkey
     assert item.is_approved is False
 
 
-def test_review_flag_uses_drawing_units_and_warning_scope(api):
+def test_review_flag_uses_drawing_units_and_warning_scope(api, monkeypatch):
     client, db = api
     drawing = drawing_row()
     drawing.units_confirmed = None
     drawing.warnings = [{"code": "LAYER_ZERO_OR_SUSPECT", "severity": "warning", "layer": "ME_WIRE",
                          "message": "Cần kiểm tra", "suggestion": "Mở bản vẽ"}]
     items = [boq_row(drawing), boq_row(drawing, layer_name="ME_OTHER", is_approved=True)]
+    monkeypatch.setattr(boq, "load_project_cad", AsyncMock(return_value=({drawing.id: drawing}, items, {}, [])))
     db.get.return_value = drawing
     db.execute.return_value = Mock()
     db.execute.return_value.scalars.return_value.all.return_value = items
@@ -359,7 +360,7 @@ def test_review_needed_rows_block_final_export_and_override_is_audited(api, monk
     assert event.warnings[0]["code"] == "CAD_REVIEW_PENDING"
 
 
-def test_s4c_inferred_floor_requires_sheet_confirmation_before_approval(api, tmp_path):
+def test_s4c_inferred_floor_requires_sheet_confirmation_before_approval(api, tmp_path, monkeypatch):
     path = tmp_path / "unconfirmed-floor.dxf"
     make_sheet_fixture(path)
     doc = ezdxf.readfile(path)
@@ -380,6 +381,7 @@ def test_s4c_inferred_floor_requires_sheet_confirmation_before_approval(api, tmp
     assert wc.quantity_count == 9
     item = boq_row(drawing, block_name="WC", layer_name=wc.layer_name, total_qty=Decimal(9),
                    sheet_breakdown=wc.sheet_breakdown)
+    monkeypatch.setattr(boq, "load_project_cad", AsyncMock(return_value=({drawing.id: drawing}, [item], {}, [])))
 
     client, db = api
     db.scalar.return_value = project

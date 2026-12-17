@@ -21,6 +21,7 @@ from app.db.models import BoqItem, CadFileFormat, CadOutlineRule, CadQuantityAud
 from app.db.session import get_async_db
 from app.schemas.boq import (
     DrawingStatusRead,
+    DrawingDisciplineUpdate,
     CadBlockRuleEdit,
     CadOutlineRuleEdit,
     CadOutlineRuleRead,
@@ -337,6 +338,18 @@ async def get_drawing_status(drawing_id: UUID, db: AsyncSession = Depends(get_as
     return drawing
 
 
+@router.patch("/drawings/{drawing_id}/discipline", response_model=DrawingStatusRead)
+async def update_drawing_discipline(drawing_id: UUID, payload: DrawingDisciplineUpdate, db: AsyncSession = Depends(get_async_db)):
+    project = await db.scalar(select(Project).join(Drawing).where(Drawing.id == drawing_id).with_for_update(of=Project))
+    drawing = await db.get(Drawing, drawing_id, with_for_update=True) if project is not None else None
+    if drawing is None:
+        raise HTTPException(404, "Drawing not found.")
+    drawing.discipline_override = payload.discipline
+    await db.commit()
+    await db.refresh(drawing)
+    return drawing
+
+
 @router.patch("/drawings/{drawing_id}/units", response_model=DrawingStatusRead)
 async def confirm_drawing_units(
     drawing_id: UUID, payload: DrawingUnitsUpdate, db: AsyncSession = Depends(get_async_db),
@@ -567,7 +580,7 @@ async def list_cad_block_rules(project_id: UUID, db: AsyncSession = Depends(get_
 
 @router.put("/projects/{project_id}/cad-block-rules", response_model=CadBlockRuleEdit)
 async def save_cad_block_rule(project_id: UUID, payload: CadBlockRuleEdit, db: AsyncSession = Depends(get_async_db)):
-    if await db.get(Project, project_id) is None:
+    if await db.get(Project, project_id, with_for_update=True) is None:
         raise HTTPException(404, "Không tìm thấy dự án.")
     rule = payload.model_dump(exclude={"block_name", "scope"}, exclude_none=True)
     if payload.action != "map":

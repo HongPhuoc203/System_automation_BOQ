@@ -53,6 +53,21 @@ class CadWarningConfig:
 DEFAULT_CAD_WARNING_CONFIG = CadWarningConfig()
 
 
+def project_domain_warning(drawings, config=DEFAULT_CAD_WARNING_CONFIG):
+    # Legacy drawings need a recount before they can contribute to a whole-project share.
+    evidence = [(drawing.parse_summary or {}).get("domain_content") for drawing in drawings]
+    measured = [counts for counts in evidence if counts and counts.get("total", 0)]
+    total = sum(counts["total"] for counts in measured)
+    me = sum(counts.get("me", 0) for counts in measured)
+    if len(measured) < 2 or len(measured) != len(evidence) or total < config.domain_min_entities or me / total > config.domain_max_me_share:
+        return None
+    return CadWarning(code="DOMAIN_MISMATCH", severity="error", message="Tỷ lệ đối tượng M&E của dự án rất thấp.",
+                      value={"me_share": round(me / total, 4), "me_entities": me, "total_entities": total,
+                             "drawings_measured": len(measured), "drawings_total": len(evidence),
+                             "architecture_share": round(sum(counts.get("architecture", 0) for counts in measured) / total, 4)},
+                      suggestion="Kiểm tra phạm vi dự án và bổ sung bản vẽ điện, nước hoặc điều hòa phù hợp.")
+
+
 def warning_applies(warning: CadWarning, layer: str, block: str | None) -> bool:
     return warning["severity"] != "info" and warning["code"] != "CAD_SCHEDULE_UNCERTAIN" and (
         "layer" not in warning or warning["layer"] == layer) and (

@@ -85,6 +85,8 @@ export interface DrawingStatusRead {
   filename: string;
   file_format: "DWG" | "DXF";
   status: DrawingStatus;
+  discipline: DrawingDiscipline;
+  discipline_confirmed: boolean;
   celery_task_id?: string | null;
   error_message?: string | null;
   insunits?: number | null;
@@ -122,7 +124,25 @@ export interface CadBlockRule {
   action: "default" | "map" | "ignore" | null;
   item_name: string | null;
   device_class?: "switch" | "socket" | "tray" | "lighting" | "plumbing" | "hvac" | "electrical" | null;
+  allowed_disciplines?: DrawingDiscipline[] | null;
   deduplicate: boolean;
+}
+
+export type DrawingDiscipline = "electrical" | "plumbing" | "hvac" | "other";
+
+export interface ProjectCadRepeat {
+  id?: string;
+  code: "REPEATED_ACROSS_DRAWINGS" | "CAD_RECOUNT_REQUIRED";
+  block: string;
+  floor?: string;
+  workshop?: string;
+  suggested_drawing_id?: string;
+  members: { drawing_id: string; filename: string; count?: number }[];
+}
+
+export interface ProjectCadReview {
+  repeats: ProjectCadRepeat[];
+  domain_warning: CadWarning | null;
 }
 
 export interface CadOutlineRule {
@@ -186,7 +206,8 @@ export interface BoqItemRead {
   drawing_id: string;
   sheet_id?: string | null;
   schedule_comparison?: CadScheduleComparison | null;
-  sheet_breakdown?: { sheet_id: string; label: string; count?: number; saved_count?: number; length_m?: number;
+  sheet_breakdown?: { sheet_id: string | null; label: string; count?: number; saved_count?: number; length_m?: number;
+    project_suppressed_count?: number;
     unclassified_plan_count?: number; unclassified_retained_handles?: string[];
     raw_length_m?: number; merged_length_m?: number; overlapped_length_m?: number; length_rule?: "raw" | "merged" | "block_outline_area_width";
     outline_source_block?: string;
@@ -212,6 +233,7 @@ export interface BoqItemRead {
   unit_mapping_needs_review?: boolean;
   cad_review_required?: boolean;
   cad_review_reasons?: string[];
+  project_suppressions?: { sheet_id: string | null; label: string; count: number; reason: "discipline" | "repeat" }[];
   source_kb_item_id?: string | null;
   mapping_source: MappingSource;
   ai_confidence?: number | null;

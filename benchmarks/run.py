@@ -92,7 +92,7 @@ def saved_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
 
 
-def run_one(path, case, client, snapshot, args, timestamp, plan=None):
+def run_one(path, case, client, snapshot, args, timestamp, plan=None, runtime_images=None):
     with TemporaryDirectory(prefix="mande-benchmark-") as temporary:
         base = Path(temporary) if case.get("self_test") else ROOT
         if case.get("self_test"):
@@ -129,7 +129,8 @@ def run_one(path, case, client, snapshot, args, timestamp, plan=None):
                           "gain_per_decision_pct_points": delta / count if count and delta is not None else None,
                           "error_reduction_vnd": reduction, "error_reduction_per_decision_vnd": reduction / count if count else None}
         result = {
-            **snapshot, "case_id": case["id"], "split": case["split"], "mode": case["project_mode"],
+            **snapshot, "runtime_images": runtime_images or {},
+            "case_id": case["id"], "split": case["split"], "mode": case["project_mode"],
             "scope": case.get("scope"), "self_test": case.get("self_test", False),
             "case_sha256": sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
             "first_heldout_application_commit": first, "rerun_after_code_change": rerun,
@@ -181,9 +182,10 @@ def main():
             selected.append((path, case))
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     REPORTS.mkdir(exist_ok=True)
+    snapshot, runtime_images = {}, {}
     if selected:
         snapshot = application_snapshot()
-        endpoint = verify_stack(args.compose_project, args.port)
+        endpoint = verify_stack(args.compose_project, args.port, runtime_images=runtime_images)
         with httpx.Client(base_url=endpoint, timeout=args.timeout, trust_env=False) as client:
             for path, case in selected:
                 print(f"Running {case['id']} [{case['split']}]", flush=True)
@@ -192,19 +194,20 @@ def main():
                     if args.mode == "assisted":
                         plan_path = path.with_name("assisted.yaml")
                         plan = {**read_actions(plan_path), "sha256": sha_file(plan_path)}
-                    result = run_one(path, case, client, snapshot, args, timestamp, plan)
+                    result = run_one(path, case, client, snapshot, args, timestamp, plan, runtime_images)
                 except (ValueError, OSError, httpx.HTTPError, KeyError, sqlite3.Error) as exc:
                     errors.append((case["id"], str(exc)))
                     print(f"FAILED {case['id']}: {exc}", file=sys.stderr, flush=True)
                     continue
                 results.append(result)
                 print(f"{result['report_stem']}.md · {result['seconds']:.3f}s · {result['anchor_statuses']}", flush=True)
-    overview = summary(results, skipped, args.mode)
+    overview = summary(results, skipped, args.mode, {**snapshot, "runtime_images": runtime_images})
     if errors:
         overview += "\n## Failed\n\n" + "\n".join(f"- {case} · {message}" for case, message in errors) + "\n"
     out = REPORTS / f"summary_{timestamp}.md"
     out.write_text(overview, encoding="utf-8")
     saved_json(out.with_suffix(".json"), {
+        **snapshot, "runtime_images": runtime_images,
         "benchmark_mode": args.mode,
         "dev": [result["report_stem"] for result in results if result["split"] == "dev" and not result["self_test"]],
         "heldout": [result["report_stem"] for result in results if result["split"] == "heldout"],

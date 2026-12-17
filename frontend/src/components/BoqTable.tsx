@@ -239,6 +239,11 @@ export function BoqTable({
                         )}
                       </div>
                       <div className="mt-1 font-medium text-slate-900">{item.description}</div>
+                      {item.project_suppressions?.map((part) => (
+                        <div key={`${part.sheet_id}:${part.reason}`} className="mt-1 text-[11px] text-slate-600">
+                          {part.label} · loại {part.count} vị trí {part.reason === "discipline" ? "theo bộ môn" : "trùng giữa bản vẽ"}
+                        </div>
+                      ))}
                       {!!item.sheet_breakdown?.length && (
                         <ul className="mt-1 space-y-0.5 text-[11px] text-slate-600" aria-label="Khối lượng theo tờ">
                           {item.sheet_breakdown.map((sheet) => (

@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, computed_field, model_validator
 
 from app.db.models import QuoteType
+from app.services.cad_discipline import DrawingDiscipline
 from app.services.cad_warnings import CadWarning
 from app.services.units import norm_quantity_divisor
 
@@ -85,6 +86,8 @@ class DrawingStatusRead(BaseModel):
     error_message: Optional[str]
     insunits: Optional[int]
     units_confirmed: Optional[int] = None
+    discipline: DrawingDiscipline = "other"
+    discipline_confirmed: bool = False
     unit_scale_to_m: Decimal
     elevation_config: dict[str, Any]
     parse_summary: dict[str, Any]
@@ -95,6 +98,16 @@ class DrawingStatusRead(BaseModel):
 
 class DrawingUnitsUpdate(BaseModel):
     units_confirmed: Literal[1, 2, 4, 5, 6]
+
+
+class DrawingDisciplineUpdate(BaseModel):
+    discipline: DrawingDiscipline | None
+
+
+class ProjectRepeatReview(BaseModel):
+    review_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    keep: UUID | Literal["keep_both"]
+    confirmed_by: str = Field(min_length=1, max_length=128, pattern=r"\S")
 
 
 class SheetEdit(BaseModel):
@@ -142,6 +155,7 @@ class CadBlockRuleEdit(BaseModel):
     action: Literal["default", "map", "ignore"] | None = None
     item_name: str | None = Field(default=None, max_length=250)
     device_class: Literal["switch", "socket", "tray", "lighting", "plumbing", "hvac", "electrical"] | None = None
+    allowed_disciplines: list[DrawingDiscipline] | None = Field(default=None, max_length=4)
     deduplicate: bool = True
 
     @model_validator(mode="after")
@@ -204,6 +218,7 @@ class BoqItemRead(BaseModel):
     unit_mapping_needs_review: bool = False
     cad_review_required: bool = False
     cad_review_reasons: list[str] = Field(default_factory=list)
+    project_suppressions: list[dict[str, Any]] = Field(default_factory=list)
     source_kb_item_id: Optional[UUID] = None
     mapping_source: str
     ai_confidence: Optional[float]

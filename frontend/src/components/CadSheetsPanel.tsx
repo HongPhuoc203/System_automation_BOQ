@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { confirmCadSheets, listCadBlockRules, listCadOutlineRules, listCadRouteRules, listCadSheets, saveCadBlockRule, saveCadOutlineRule, saveCadRouteRule, saveCadSheets } from "@/lib/api";
-import type { CadBlockRule, CadOutlineRule, CadSheet, DrawingStatusRead, SheetType } from "@/lib/types";
+import type { CadBlockRule, CadOutlineRule, CadSheet, DrawingDiscipline, DrawingStatusRead, SheetType } from "@/lib/types";
+import { disciplineLabels } from "@/components/ProjectCadReview";
 
 const types: Record<SheetType, string> = {
   plan: "Mặt bằng", detail: "Chi tiết", schematic: "Sơ đồ", legend: "Chú giải / thống kê",
@@ -34,11 +35,17 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
   const routeOptions = Array.from(new Set([...mergedLayers, ...(drawing.warnings ?? [])
     .flatMap((warning) => warning.code === "OVERLAPPING_ROUTE_SEGMENTS" && warning.layer ? [warning.layer] : [])])).sort();
   const ready = loaded && !busy && (drawing.status === "CALCULATED" || drawing.status === "FAILED");
+  const request = useRef<{ key: string; promise: Promise<[CadSheet[], CadBlockRule[], string[], CadOutlineRule[]]> }>();
 
   useEffect(() => {
     let active = true;
     setLoaded(false);
-    Promise.all([listCadSheets(drawing.id), listCadBlockRules(drawing.project_id), listCadRouteRules(drawing.project_id), listCadOutlineRules(drawing.project_id)]).then(([nextSheets, nextRules, routes, outlines]) => {
+    const key = `${drawing.id}:${drawing.project_id}:${drawing.status}`;
+    if (request.current?.key !== key) {
+      request.current = { key, promise: Promise.all([listCadSheets(drawing.id), listCadBlockRules(drawing.project_id),
+        listCadRouteRules(drawing.project_id), listCadOutlineRules(drawing.project_id)]) };
+    }
+    request.current.promise.then(([nextSheets, nextRules, routes, outlines]) => {
       if (!active) return;
       setSheets(nextSheets);
       setRules(nextRules);
@@ -77,6 +84,7 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
       await trackSave(async () => {
         await saveCadBlockRule(drawing.project_id, rule);
         setRules(await listCadBlockRules(drawing.project_id));
+        onConfirmed();
       });
       setMessage("Đã lưu quy tắc. Chọn Tính lại để cập nhật BOQ của bản vẽ này.");
     } catch (error) {
@@ -222,6 +230,19 @@ export function CadSheetsPanel({ drawing, onFocus, onUpdated, onConfirmed, track
               <option value="socket">Ổ cắm</option><option value="lighting">Đèn</option><option value="tray">Máng cáp</option>
               <option value="electrical">Điện</option><option value="plumbing">Cấp thoát nước</option><option value="hvac">Điều hòa</option>
             </select>
+            <fieldset className="flex flex-wrap gap-2 text-xs">
+              <legend>Bộ môn được tính (mặc định theo loại thiết bị)</legend>
+              {(Object.entries(disciplineLabels) as [DrawingDiscipline, string][]).map(([key, label]) => (
+                <label key={key} className="flex gap-1">
+                  <input type="checkbox" checked={rule.allowed_disciplines?.includes(key) ?? false}
+                    onChange={(event) => {
+                      const selected = rule.allowed_disciplines ?? [];
+                      const allowed = event.target.checked ? [...selected, key] : selected.filter((value) => value !== key);
+                      setRule({ ...rule, allowed_disciplines: allowed.length ? allowed : null });
+                    }} />{label}
+                </label>
+              ))}
+            </fieldset>
             <label className="flex gap-1 text-xs"><input type="checkbox" checked={rule.deduplicate}
               onChange={(event) => setRule({ ...rule, deduplicate: event.target.checked })} />Gộp trùng cùng tầng</label>
             <button className={button} disabled={busy}>Lưu quy tắc</button>

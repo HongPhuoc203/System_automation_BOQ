@@ -38,7 +38,7 @@ def application_snapshot():
     }
 
 
-def verify_stack(compose_project, port, backend=None):
+def verify_stack(compose_project, port, backend=None, *, runtime_images=None):
     containers = {}
     for service in SERVICES:
         ids = command("docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={compose_project}",
@@ -75,6 +75,9 @@ print(json.dumps({name: hashlib.sha256(pathlib.Path(name).read_bytes()).hexdiges
                          data=json.dumps(files).encode())
         if json.loads(result) != expected:
             raise ValueError(f"{service} source differs from the benchmark checkout.")
+    if runtime_images is not None:
+        output = command("docker", "inspect", "--format", "{{.Config.Image}} {{.Image}}", *containers.values())
+        runtime_images.update(zip(containers, output.decode().splitlines(), strict=True))
     return f"http://127.0.0.1:{port}/api/v1"
 
 

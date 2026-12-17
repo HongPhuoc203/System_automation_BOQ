@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +17,7 @@ from rtree import index as rtree_index
 from shapely.geometry import LineString, Point, Polygon
 
 from app.core.config import settings
+from app.services.cad_discipline import discipline_hints
 from app.services.cad_vertical import associate_layers
 from app.services.cad_warnings import (
     DEFAULT_CAD_WARNING_CONFIG,
@@ -541,6 +542,8 @@ class CadParserService:
         layers_seen: set[str] = set()
         xref_blocks_skipped = 0
         legend_blocks_skipped = 0
+        discipline_content_votes = Counter()
+        layer_discipline_hints = {}
 
         global_min_x, global_min_y = math.inf, math.inf
         global_max_x, global_max_y = -math.inf, -math.inf
@@ -563,6 +566,10 @@ class CadParserService:
                 continue
             if not explicitly_mapped and active_layers is not None and raw_layer not in active_layers and layer_name not in active_layers:
                 continue
+            if me_entity:
+                if layer_name not in layer_discipline_hints:
+                    layer_discipline_hints[layer_name] = discipline_hints(layer_name)
+                discipline_content_votes.update(layer_discipline_hints[layer_name])
 
             if dxftype == "INSERT":
                 if self._is_xref_insert(doc, entity):
@@ -589,6 +596,7 @@ class CadParserService:
                 if sheet is not None:
                     breakdown = block_sheets[layer_name, block_name].setdefault(str(sheet.id), {
                         "sheet_id": str(sheet.id), "label": sheet.label, "count": 0, "saved_count": 0,
+                        "floor": sheet.floor_guess, "workshop": sheet.workshop_guess,
                     })
                     if fallback_plan:
                         breakdown.setdefault("unclassified_plan_rule", "included_plan_floor_dedup")
@@ -600,9 +608,16 @@ class CadParserService:
                             breakdown["saved_count"] += 1
                             continue
                     breakdown["count"] += 1
+                    breakdown.setdefault("count_positions_m", []).append([round(value, 6) for value in takeoff.relative(sheet, point)])
                     if fallback_plan:
                         breakdown["unclassified_plan_count"] += 1
                         breakdown["unclassified_retained_handles"].append(entity.dxf.handle)
+                else:
+                    breakdown = block_sheets[layer_name, block_name].setdefault(None, {
+                        "sheet_id": None, "label": "Model space", "count": 0, "count_positions_m": [],
+                    })
+                    breakdown["count"] += 1
+                    breakdown["count_positions_m"].append([round(x_m, 6), round(y_m, 6)])
 
                 warning_detector.observe_insert(entity, layer_name, block_name)
                 placements.append((layer_name, block_name, Point(x_m, y_m)))
@@ -833,6 +848,10 @@ class CadParserService:
             "sheet_takeoff": True,
             "sheet_scales": list(takeoff.scale_checks(confirmed_units if confirmed_units is not None else insunits)),
             "sheet_metadata_checked": True,
+            "domain_content": dict(warning_detector.content),
+            "discipline_content_votes": dict(discipline_content_votes),
+            "discipline_sheet_votes": dict(Counter(hint for sheet in sheets if sheet.included and sheet.type_guess == "plan"
+                                                   for hint in discipline_hints(sheet.caption))),
         }
 
         outline_warnings = []

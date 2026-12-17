@@ -10,6 +10,7 @@ import { DrawingSidebar } from "@/components/DrawingSidebar";
 import { KbDrawer } from "@/components/KbDrawer";
 import { ProjectBar } from "@/components/ProjectBar";
 import { ProjectHub } from "@/components/ProjectHub";
+import { ProjectCadReview } from "@/components/ProjectCadReview";
 import {
   approveBoqItem,
   confirmDrawingUnits,
@@ -128,8 +129,8 @@ export default function HomePage() {
   );
 
   const activeDrawing = useMemo(
-    () => drawings.find((d) => d.id === activeDrawingId) || null,
-    [drawings, activeDrawingId]
+    () => drawings.find((d) => d.id === activeDrawingId && d.project_id === selectedProjectId) || null,
+    [drawings, activeDrawingId, selectedProjectId]
   );
 
   const selectedBoqItem = useMemo(
@@ -489,7 +490,7 @@ export default function HomePage() {
   const handleSaveBoqRow = async (boqItemId: string, patch: BoqItemUpdate) => {
     try {
       const updated = await updateBoqItem(boqItemId, patch);
-      setBoqItems((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      if (activeDrawingRef.current === updated.drawing_id) await refreshDrawingData(updated.drawing_id);
       showToast("success", "Đã lưu thay đổi dòng BOQ.");
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : "Lưu dòng BOQ thất bại.");
@@ -505,7 +506,7 @@ export default function HomePage() {
         save_to_memory: true,
         memory_scope_project_only: false,
       });
-      setBoqItems((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      if (activeDrawingRef.current === updated.drawing_id) await refreshDrawingData(updated.drawing_id);
       showToast("success", `Đã duyệt mã ${updated.norm_code} và lưu vào MappingMemory.`);
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : "Duyệt dòng BOQ thất bại.");
@@ -565,7 +566,7 @@ export default function HomePage() {
     setApplyingKbId(kbItemId);
     try {
       const updated = await copyBoqFromKb(boqItemId, kbItemId);
-      setBoqItems((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      if (activeDrawingRef.current === updated.drawing_id) await refreshDrawingData(updated.drawing_id);
       showToast("success", "Đã áp dụng đơn giá từ Kho KB vào dòng BOQ.");
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : "Áp dụng đơn giá KB thất bại.");
@@ -628,10 +629,15 @@ export default function HomePage() {
 
   const cadReview = activeDrawing && (
     <>
+      <ProjectCadReview key={`discipline-${activeDrawing.id}`} drawing={activeDrawing} rows={boqItems} trackSave={trackSheetSave}
+        onUpdated={async (updated) => {
+          if (updated) setDrawings((previous) => previous.map((drawing) => drawing.id === updated.id ? updated : drawing));
+          if (activeDrawingRef.current === activeDrawing.id) await refreshDrawingData(activeDrawing.id);
+        }} />
       <DrawingCadReview key={`${activeDrawing.id}:${activeDrawing.units_confirmed}`} drawing={activeDrawing}
         confirming={confirmingUnits} onConfirm={handleConfirmUnits}
         onFocus={(warning) => { setSheetFocus(null); setWarningFocus({ drawingId: activeDrawing.id, warning }); setShowCanvas(true); }} />
-      <CadSheetsPanel key={activeDrawing.id} drawing={activeDrawing}
+      <CadSheetsPanel key={`sheets-${activeDrawing.id}`} drawing={activeDrawing}
         trackSave={trackSheetSave}
         onConfirmed={() => void refreshDrawingData(activeDrawing.id)}
         onFocus={(sheet) => {
@@ -643,8 +649,8 @@ export default function HomePage() {
           if (updated.parse_summary?.sheet_recount_pending) startingRecounts.current.set(updated.id, updated.project_id);
           setDrawings((previous) => previous.map((drawing) => drawing.id === updated.id ? updated : drawing));
         }} />
-      <CadSchedulesPanel key={activeDrawing.id} drawing={activeDrawing} selected={selectedBoqItem} trackSave={trackSheetSave}
-        onSaved={(updated) => setBoqItems((previous) => previous.map((item) => item.id === updated.id ? updated : item))} />
+      <CadSchedulesPanel key={`schedules-${activeDrawing.id}`} drawing={activeDrawing} selected={selectedBoqItem} trackSave={trackSheetSave}
+        onSaved={() => { if (activeDrawingRef.current === activeDrawing.id) void refreshDrawingData(activeDrawing.id); }} />
     </>
   );
   const drawingScale = Number(activeDrawing?.unit_scale_to_m ?? 1);
@@ -888,21 +894,23 @@ export default function HomePage() {
         <div className="mt-6 space-y-6">
           <div className={step === "intake" ? "grid items-start gap-6 lg:grid-cols-[400px_minmax(0,1fr)]" : "space-y-6"}>
             {/* Step 1 Left Column: CAD Drawings Upload */}
-            <div hidden={step !== "intake"} className="min-w-0 space-y-4">
-              <DrawingSidebar
-                key={selectedProject.id}
-                project={selectedProject}
-                drawings={drawings}
-                activeDrawing={activeDrawing}
-                onSelectDrawing={selectDrawing}
-                onUploadDrawing={handleUploadDrawing}
-                onUpdateElevations={handleUpdateElevations}
-                onParsePreview={parsePreviewDxf}
-                uploading={uploadingDrawing}
-                updatingElevations={updatingElevations}
-              />
+            <div hidden={step === "export" || (step === "quote" && hasWorkList && !showCadBoqInListMode)} className="min-w-0 space-y-4">
+              <div hidden={step !== "intake"}>
+                <DrawingSidebar
+                  key={selectedProject.id}
+                  project={selectedProject}
+                  drawings={drawings}
+                  activeDrawing={activeDrawing}
+                  onSelectDrawing={selectDrawing}
+                  onUploadDrawing={handleUploadDrawing}
+                  onUpdateElevations={handleUpdateElevations}
+                  onParsePreview={parsePreviewDxf}
+                  uploading={uploadingDrawing}
+                  updatingElevations={updatingElevations}
+                />
+              </div>
               {cadReview}
-              {activeDrawing && (
+              {step === "intake" && activeDrawing && (
                 <div className="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
                   <button
                     type="button"
@@ -1046,7 +1054,6 @@ export default function HomePage() {
                     </button>
                   </div>
 
-                  {cadReview}
                   {showCanvas && cadViewer}
 
                   <BoqTable
@@ -1106,7 +1113,6 @@ export default function HomePage() {
                       </select>
                     </label>
                   </div>
-                  {cadReview}
                   {showCanvas && cadViewer}
                   <BoqTable
                     items={boqItems}

@@ -14,11 +14,12 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.v1.endpoints.boq import project_export_response
 from app.db.models import (
-    BoqItem, Drawing, DrawingStatus, HistoricalQuote, HistoricalQuoteItem, Project, QuoteIngestStatus, QuoteType,
+    Drawing, DrawingStatus, HistoricalQuote, HistoricalQuoteItem, Project, QuoteIngestStatus, QuoteType,
 )
 from app.db.session import get_async_db
 from app.services.draft_quote import draft_rows
 from app.services.excel_exporter import excel_exporter_service
+from app.services.project_cad import load_project_cad
 from app.services.work_list import (
     WorkListColumns,
     WorkListDecision,
@@ -51,12 +52,10 @@ async def load_project(project_id: UUID, db: AsyncSession, lock: bool = False) -
 
 
 async def cad_rows(project_id: UUID, db: AsyncSession):
-    result = await db.execute(
-        select(BoqItem, Drawing.floor_name).join(Drawing)
-        .where(Drawing.project_id == project_id, BoqItem.sheet_excluded.is_(False))
-        .order_by(Drawing.floor_name, BoqItem.description, BoqItem.id)
-    )
-    return result.all()
+    project = await load_project(project_id, db)
+    drawings, items, _, _ = await load_project_cad(db, project)
+    rows = [(item, drawings[item.drawing_id].floor_name) for item in items]
+    return sorted(rows, key=lambda row: (row[1], row[0].description, row[0].id))
 
 
 @router.get("/projects/{project_id}/work-list")
