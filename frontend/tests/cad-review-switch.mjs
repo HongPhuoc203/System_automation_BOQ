@@ -52,6 +52,8 @@ async function waitFor(expression) {
 
 const buttons = "[...document.querySelectorAll('button')]";
 const findButton = (text) => `${buttons}.find(e => e.getClientRects().length && e.textContent.includes(${JSON.stringify(text)}))`;
+const projectSelect = "[...document.querySelectorAll('select')].find(e=>e.closest('label')?.textContent.startsWith('Dự án đang mở'))";
+const stepButton = (text) => `[...document.querySelectorAll('nav[aria-label] button')].find(e=>e.textContent.includes(${JSON.stringify(text)}))`;
 const sheets = "[...document.querySelectorAll('summary')].filter(e=>e.textContent.startsWith('Tờ bản vẽ'))";
 const schedules = "[...document.querySelectorAll('summary')].filter(e=>e.textContent.startsWith('Bảng thống kê trong bản vẽ'))";
 const samples = [];
@@ -69,13 +71,26 @@ try {
   await Promise.all([call("Network.enable"), call("Runtime.enable"), call("Page.enable")]);
   duplicateKeys.length = 0; // Runtime.enable can replay warnings from an earlier page load.
   await call("Page.navigate", { url: frontend });
+  let previousProject;
   for (const project of projects) {
-    await waitFor(`!!${findButton(project)}`);
     const start = getters.length;
-    await evaluate(`${findButton(project)}.click()`);
+    if (previousProject) {
+      await evaluate(`(()=>{const select=${projectSelect}; select.value=[...select.options].find(option=>option.textContent.includes(${JSON.stringify(project)})).value; select.dispatchEvent(new Event('change',{bubbles:true}))})()`);
+    } else {
+      await waitFor(`!!${findButton(project)}`);
+      await evaluate(`${findButton(project)}.click()`);
+    }
     await waitFor("!!document.querySelector('nav[aria-label]')");
     // These audited projects have CAD drawings and no work list.
     await measure(project, start);
+    if (previousProject) assert.ok(samples.at(-1).calls.every((path) => !path.includes(previousProject)), "The previous project was fetched again");
+    previousProject = await evaluate(`${projectSelect}.value`);
+    await waitFor(`${stepButton("Báo giá & Xác nhận")}.getAttribute('aria-current') === 'step'`);
+    const beforeStepSwitch = getters.length;
+    await evaluate(`${stepButton("Thêm bản vẽ & List")}.click()`);
+    await evaluate(`${stepButton("Báo giá & Xác nhận")}.click()`);
+    await sleep(400);
+    assert.equal(getters.length, beforeStepSwitch, "Step switch reloaded the CAD panels");
     const select = "[...document.querySelectorAll('select')].find(e=>e.closest('label')?.textContent.startsWith('Bản vẽ đang xem'))";
     if (await evaluate(`${select}?.options.length > 1`)) {
       const drawingStart = getters.length;
@@ -84,9 +99,9 @@ try {
       await measure(`${project} second drawing`, drawingStart);
       assert.ok(samples.at(-1).calls.every((path) => !path.includes(previous)), "The previous drawing was fetched again");
     }
-    await evaluate(`${findButton("Danh sách dự án")}.click()`);
-    await waitFor(`${sheets}.length === 0 && ${schedules}.length === 0`);
   }
+  await evaluate(`${findButton("Danh sách dự án")}.click()`);
+  await waitFor(`${sheets}.length === 0 && ${schedules}.length === 0`);
   console.log(JSON.stringify({ samples, duplicateKeyWarnings: duplicateKeys.length, duplicateKeys: [...new Set(duplicateKeys)] }, null, 2));
   for (const result of samples) {
     assert.deepEqual(result.panels, [1, 1], result.label);

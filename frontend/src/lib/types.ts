@@ -233,7 +233,7 @@ export interface BoqItemRead {
   unit_mapping_needs_review?: boolean;
   cad_review_required?: boolean;
   cad_review_reasons?: string[];
-  project_suppressions?: { sheet_id: string | null; label: string; count: number; reason: "discipline" | "repeat" }[];
+  project_suppressions?: { sheet_id: string | null; label: string; count: number; reason: "discipline" | "repeat" | "recount_required" }[];
   source_kb_item_id?: string | null;
   mapping_source: MappingSource;
   ai_confidence?: number | null;

@@ -241,7 +241,8 @@ export function BoqTable({
                       <div className="mt-1 font-medium text-slate-900">{item.description}</div>
                       {item.project_suppressions?.map((part) => (
                         <div key={`${part.sheet_id}:${part.reason}`} className="mt-1 text-[11px] text-slate-600">
-                          {part.label} · loại {part.count} vị trí {part.reason === "discipline" ? "theo bộ môn" : "trùng giữa bản vẽ"}
+                          {part.label} · {part.count} vị trí {part.reason === "recount_required" ? "chờ tính lại" :
+                            part.reason === "discipline" ? "loại theo bộ môn" : "loại do trùng giữa bản vẽ"}
                         </div>
                       ))}
                       {!!item.sheet_breakdown?.length && (

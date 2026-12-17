@@ -50,6 +50,7 @@ def test_parser_records_all_retained_frame_relative_positions(tmp_path):
 
 @pytest.mark.parametrize("offset, rules, expected_saved, expected_review", [
     (10, {"wc": {"device_class": "plumbing"}}, 9, False),
+    (10, {"wc": {"device_class": "plumbing", "allowed_disciplines": ["plumbing", "electrical"]}}, 9, True),
     (10, {}, 9, True),
     (200, {}, 0, False),
 ])
@@ -102,3 +103,16 @@ def test_position_matching_can_reassign_an_earlier_pair():
 
     assert matching_positions([(0.015, 0), (0, 0)], [(0.01, 0), (0.03, 0)])
     assert not matching_positions([(0, 0), (0, 0)], [(0.01, 0), (0.03, 0)])
+
+
+def test_legacy_rows_with_missing_positions_are_withheld_until_recount(tmp_path):
+    from app.services.project_cad import project_fixture_accounting
+
+    drawings, items = records(tmp_path, 200)
+    reductions, reviews = project_fixture_accounting(drawings, items, {}, {})
+    assert reductions == {} and reviews == []
+    del items[0].sheet_breakdown[0]["count_positions_m"]
+    reductions, reviews = project_fixture_accounting(drawings, items, {}, {})
+    review, = reviews
+    assert review["code"] == "CAD_RECOUNT_REQUIRED"
+    assert all(reductions[item.id][0]["reason"] == "recount_required" for item in items)

@@ -68,7 +68,7 @@ def allowed_disciplines(rule):
 def project_fixture_accounting(drawings, items, rules, decisions):
     reductions = defaultdict(list)
     occurrences = defaultdict(lambda: defaultdict(list))
-    eligible = defaultdict(set)
+    eligible = defaultdict(list)
     legacy = set()
     for item in items:
         if not item.block_name or not is_compatible_cad_unit("BLOCK", item.unit):
@@ -78,15 +78,16 @@ def project_fixture_accounting(drawings, items, rules, decisions):
         allowed = allowed_disciplines(rules.get(family, {}))
         measured = item.horizontal_qty if item.horizontal_qty is not None else item.total_qty
         parts = [part for part in item.sheet_breakdown or [] if part.get("count")]
+        fallback = {"count": int(measured), "sheet_id": None, "label": drawing.floor_name}
         if allowed is not None and drawing.discipline not in allowed:
-            for part in parts or [{"count": int(measured), "sheet_id": None, "label": drawing.floor_name}]:
+            for part in parts or [fallback]:
                 reductions[item.id].append({"sheet_id": part["sheet_id"], "label": part["label"],
                                             "count": part["count"], "reason": "discipline",
                                             "allowed_disciplines": allowed, "discipline": drawing.discipline})
             continue
         if not measured:
             continue
-        eligible[family].add(item.drawing_id)
+        eligible[family].append((item, parts or [fallback]))
         if not parts or any("count_positions_m" not in part for part in parts):
             legacy.add(family)
         for part in parts:
@@ -96,8 +97,22 @@ def project_fixture_accounting(drawings, items, rules, decisions):
                 occurrences[family, floor, workshop, part["sheet_id"] is not None][item.drawing_id].append((item, part))
 
     reviews = []
+    legacy_conflicts = set()
+    for family in sorted(legacy):
+        members = defaultdict(list)
+        for item, _ in eligible[family]:
+            members[item.drawing_id].append(str(item.id))
+        if len(members) < 2:
+            continue
+        legacy_conflicts.add(family)
+        reviews.append({"code": "CAD_RECOUNT_REQUIRED", "block": family,
+                        "members": [{"drawing_id": str(key), "filename": drawings[key].filename, "row_ids": sorted(ids)}
+                                    for key, ids in sorted(members.items())]})
+        for item, parts in eligible[family]:
+            reductions[item.id].extend({"sheet_id": part["sheet_id"], "label": part["label"], "count": part["count"],
+                                        "reason": "recount_required"} for part in parts)
     for (family, floor, workshop, _), sources in sorted(occurrences.items()):
-        if len(sources) < 2:
+        if family in legacy_conflicts or len(sources) < 2:
             continue
         positions = {key: sorted(point for _, part in parts for point in part["count_positions_m"])
                      for key, parts in sources.items()}
@@ -130,13 +145,6 @@ def project_fixture_accounting(drawings, items, rules, decisions):
                         reductions[item.id].append({"sheet_id": part["sheet_id"], "label": part["label"],
                                                     "count": part["count"], "reason": "repeat",
                                                     "review_id": review_id, "retained_drawing_id": str(owner)})
-    for family in sorted(legacy):
-        if len(eligible[family]) > 1:
-            reviews.append({"code": "CAD_RECOUNT_REQUIRED", "block": family,
-                            "members": [{"drawing_id": str(key), "filename": drawings[key].filename,
-                                         "row_ids": [str(item.id) for item in items if item.drawing_id == key and
-                                                     (item.block_name or "").casefold() == family]}
-                                        for key in sorted(eligible[family])]})
     return reductions, reviews
 
 

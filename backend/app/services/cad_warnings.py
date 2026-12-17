@@ -56,8 +56,8 @@ DEFAULT_CAD_WARNING_CONFIG = CadWarningConfig()
 def project_domain_warning(drawings, config=DEFAULT_CAD_WARNING_CONFIG):
     # Legacy drawings need a recount before they can contribute to a whole-project share.
     evidence = [(drawing.parse_summary or {}).get("domain_content") for drawing in drawings]
-    measured = [counts for counts in evidence if counts and counts.get("total", 0)]
-    total = sum(counts["total"] for counts in measured)
+    measured = [counts for counts in evidence if counts is not None]
+    total = sum(counts.get("total", 0) for counts in measured)
     me = sum(counts.get("me", 0) for counts in measured)
     if len(measured) < 2 or len(measured) != len(evidence) or total < config.domain_min_entities or me / total > config.domain_max_me_share:
         return None
