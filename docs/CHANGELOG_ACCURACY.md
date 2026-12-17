@@ -894,3 +894,65 @@ Each sequence is Phase 8 baseline → Item 1 → Item 2 → Item 3. The two mode
 | Synthetic | Socket | 4 | — → — → — → — | Skipped |
 
 The isolated downgrade rehearsal reached `20261216_0009` with the outline rule table absent inside the transaction. A read-only check after rollback reported `mande_e2e|on|20261216_0010|t`. The live outline decisions used the project/block API. Layer selection passed the fixture tests, and global scope and the new controls were not exercised in a live browser. The test stack was stopped with volumes and evidence intact. The primary database stayed offline. [Downgrade and rollback output](../benchmarks/reports/phase9-migration-rollback.log)
+
+## Phase 9.1 — CAD review and cross-drawing fixture quantities
+
+Phase 9 baseline checkout `d120c77c20dbdfe11ca257684195d1534735482d` ran application commit `2386df009a8e6972291775ef526ae0ba834f9921`. Phase 9.1 was verified at application commit `551f94726c83a1b98d554b937ab5c8ff0f92dafe` on `accuracy/phase-9-1`. The isolated Compose project was `mande_phase4b_e2e_20261216` with database `mande_e2e`. The application sources were mounted into the API and workers. The frontend served a verified copy of the committed source.
+
+| Running service | Tag | Image ID |
+| --- | --- | --- |
+| API and both Celery workers | `mande-backend:latest` | `sha256:9ee1abfb68ead4726e4131b5d78601423ebcbf6321cfbc9775793f1e483e5f3c` |
+| Frontend | `node:20-alpine` | `sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293` |
+| PostgreSQL | `pgvector/pgvector:pg16` | `sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f` |
+| MinIO | `cgr.dev/chainguard/minio:latest` | `sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c` |
+| Redis | `redis:7-alpine` | `sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` |
+
+### CAD review and legacy text
+
+The Phase 9 Chrome regression observed two sheet panels and two schedule panels on project open, four sheet panels on the second BN and Vin selections, repeated React key warnings, and four requests to each CAD endpoint per selection. Phase 9.1 puts the two panels under one drawing-specific review block with distinct keys. Chrome verified one sheet panel, one schedule panel, one GET each to `/sheets`, `/cad-schedules` and `/cad-block-rules` per selection, and zero duplicate-key warnings. Intake and quote navigation reused the mounted review. [Chrome assertions](../benchmarks/reports/phase91-chrome-final.txt)
+
+The BN electrical DXF declares `ANSI_1252`, but `_TEL_DIM` uses the `SIMPLEX` and `HZTXT` style. The original bytes of handles `13E6E2` and `13E9CC` round-tripped through Windows-1252 and decoded as GBK to `防爆泛光灯` and `照明配电箱`. The current parser passes those strings through its Vietnamese decoder, and the browser renders that result. Some legacy styles also reference Vietnamese SHX (`vntimeh.shx`, `vns.shx`, `hoatbif.shx`). The existing heuristics only recognize selected TCVN3 and VNI font hints. A targeted fix would retain code-page and STYLE/font/bigfont provenance with raw label text, apply a verified decoder for identified styles, and preserve already-valid Unicode. Text handling was investigation-only.
+
+### Cross-drawing quantities
+
+Drawings expose an editable discipline and a confirmation state. Filename tokens take precedence when they identify a single discipline, followed by included plan captions and content evidence. Project and global block rules can restrict the disciplines allowed to contribute counts. Project BOQ, CAD-backed Work List quantities and workbook exports use the same adjusted quantities. The BOQ retains the original drawing and sheet attribution and displays suppressed quantities.
+
+For repeated family counts on the same floor and workshop, the comparison requires a one-to-one match of retained placements within the existing 20 mm tolerance. While review is pending, the BOQ shows one provisional contribution and export returns 409. The engineer can retain a specific drawing or explicitly retain all. The action is audited. Older drawings without position evidence withhold affected project counts and require recount. An isolated legacy BN project showed 18 withheld rows pending recount. Its export remained gated even with the general override.
+
+The targeted pytest run before implementation had five failures, including absent retained coordinates and unavailable project accounting and domain checks. The final full suite passed 75 tests, the benchmark unit suite passed 10 tests, and `tsc --noEmit --incremental false` passed. Two translated synthetic DXFs with the same WC placements within tolerance contributed nine fixtures after classification and triggered review when unclassified. A separate placement set displaced by 200 mm stayed independent. Live synthetic export returned 409 during review even with the generic override, and the explicit keep-all action exported both WC rows and wrote an audit record. [Live application evidence](../benchmarks/reports/phase91-final-live.json)
+
+| BN combined project family | Phase 9 BOQ quantity | Phase 9.1 BOQ quantity | Workbook rows before → after |
+| --- | ---: | ---: | ---: |
+| `xb` | 18 (9 DIEN + 9 NUOC) | 9 NUOC, 9 suppressed | 2 → 1 |
+| `CHAU333` | 12 (6 DIEN + 6 NUOC) | 6 NUOC, 6 suppressed | 2 → 1 |
+
+The same isolated BN project was recounted on Phase 9.1. The unclassified pair produced eight review groups, including both sanitary families, and export returned 409. The replay applied project-only plumbing classes to the two named families. The remaining six groups were reviewed with one source retained before export. [BN Phase 9 workbook evidence](../benchmarks/reports/phase91-bn-baseline.json), [BN recount, classification and review evidence](../benchmarks/reports/phase91-bn-same-project-final.json)
+
+### Project domain gate and migration
+
+The project gate aggregates recognized M&E entities over all drawings when evidence is available for the complete multi-drawing project. It uses the existing 5% M&E threshold. Drawing-level architecture-share checks still apply independently. The three Vin DXFs had 0 M&E entities out of 78 (1101 MB), 875 (2001 MD), and 52 (3001 MC). Only 2001 MD crossed the individual architecture threshold. Together they yielded 0 of 1,005 and triggered the project `DOMAIN_MISMATCH`. Export returned 409, and the explicit audited override returned 200. [Vin project evidence](../benchmarks/reports/phase91-final-live.json)
+
+Alembic `20261217_0011` adds the optional drawing override and the project review decisions. Upgrade ran only on `mande_e2e`. The downgrade statements removed both additions inside a rolled-back savepoint, and the database remained on `20261217_0011`. The isolated stack retained its data and volumes.
+
+### Benchmark quantities by anchor
+
+Both `python -m benchmarks.run --all` modes completed. All 16 automatic and 13 assisted anchors kept their quantities and statuses from the fresh Phase 9 baseline. Real-case input hashes matched. The synthetic inputs were regenerated with the same manifest and reference quantities. The held-out template had no inputs. The combined BN project above exercises a different scope from these single-drawing dev cases. [Per-anchor statuses and runtime metadata](../benchmarks/reports/phase91-anchor-comparison.md), [Phase 9 automatic](../benchmarks/reports/summary_20261217T163311999518Z.md), [Phase 9 assisted](../benchmarks/reports/summary_20261217T163312000641Z.md), [Phase 9.1 automatic](../benchmarks/reports/summary_20261217T165315526275Z.md), [Phase 9.1 assisted](../benchmarks/reports/summary_20261217T165314209975Z.md)
+
+| Case | Anchor | Quoted | Automatic before → after | Assisted before → after |
+| --- | --- | ---: | --- | --- |
+| BG | Workshop 3 copper, m | 794 | 663.2976 → 663.2976 | 663.2976 → 663.2976 |
+| BG | Workshop 5 copper, m | 889 | 1,175.5477 → 1,175.5477 | 1,175.5477 → 1,175.5477 |
+| BG | Workshop 3 condensate, m | 576 | 586.6461 → 586.6461 | 586.6461 → 586.6461 |
+| BG | Workshop 5 condensate, m | 591 | Missing → missing | Missing → missing |
+| BN DIEN | Basement lights | 60 | Missing → missing | Missing → missing |
+| BN DIEN | Round downlights | 28 | 28 → 28 | 28 → 28 |
+| BN DIEN | Switches | 36 | 34 → 34 | 28 → 28 |
+| BN DIEN | Sockets | 41 | 11 → 11 | 11 → 11 |
+| BN DIEN | 50 mm tray, m | 1,190.14 | Missing → missing | 351.6724 → 351.6724 |
+| BN NUOC | WC symbols | 10 | 10 → 10 | 10 → 10 |
+| BN NUOC | Basins | 7 | 7 → 7 | 7 → 7 |
+| BN NUOC | Grab rails | 3 | 3 → 3 | 3 → 3 |
+| BN NUOC | Floor drain | 3 | Missing → missing | Missing → missing |
+| Synthetic | WC | 2 | 2 → 2 | Skipped |
+| Synthetic | Pipe, m | 20 | 18 → 18 | Skipped |
+| Synthetic | Socket | 4 | Missing → missing | Skipped |

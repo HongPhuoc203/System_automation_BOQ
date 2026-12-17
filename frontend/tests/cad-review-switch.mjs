@@ -85,10 +85,10 @@ try {
     await measure(project, start);
     if (previousProject) assert.ok(samples.at(-1).calls.every((path) => !path.includes(previousProject)), "The previous project was fetched again");
     previousProject = await evaluate(`${projectSelect}.value`);
-    await waitFor(`${stepButton("Báo giá & Xác nhận")}.getAttribute('aria-current') === 'step'`);
     const beforeStepSwitch = getters.length;
     await evaluate(`${stepButton("Thêm bản vẽ & List")}.click()`);
     await evaluate(`${stepButton("Báo giá & Xác nhận")}.click()`);
+    await waitFor(`${stepButton("Báo giá & Xác nhận")}.getAttribute('aria-current') === 'step'`);
     await sleep(400);
     assert.equal(getters.length, beforeStepSwitch, "Step switch reloaded the CAD panels");
     const select = "[...document.querySelectorAll('select')].find(e=>e.closest('label')?.textContent.startsWith('Bản vẽ đang xem'))";
