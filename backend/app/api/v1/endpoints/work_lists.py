@@ -25,7 +25,7 @@ from app.services.draft_quote import draft_rows
 from app.services.excel_exporter import excel_exporter_service
 from app.services.project_cad import load_project_cad
 from app.services.cad_work_links import (
-    ConfirmLinks, allocation_groups, confirm_links, evidence, family_signature, invalid_allocations, is_link_line,
+    ConfirmLinks, allocatable_sheets, allocation_groups, confirm_links, evidence, family_signature, invalid_allocations, is_link_line,
     line_signature, link_revision, rank_suggestions,
 )
 from app.services.units import work_quantity_unit
@@ -163,11 +163,15 @@ async def get_work_list_links(project_id: UUID, db: AsyncSession = Depends(get_a
                       "cad_link": previous.get("cad_link"),
                       "review_required": bool(ids) and (quantity is None or any(cid not in items or items[cid].work_link_review for cid in ids))})
     unlinked = [line for line in lines if not line["cad_ids"] or line["resolved_quantity"] is None]
+    families = []
+    for cid, item in items.items():
+        source = evidence(item)
+        families.append({**source, "id": cid, "description": item.description, "unit_key": work_quantity_unit(item.unit),
+                         "filename": drawings[item.drawing_id].filename, "review_required": item.work_link_review,
+                         "line_ids": [line_id for line_id, _ in allocated.get(cid, [])],
+                         "allocatable_sheets": allocatable_sheets(source)})
     return {**suggestions, "revision": revision, "lines": lines,
-            "families": [{**evidence(item), "id": cid, "description": item.description,
-                          "unit_key": work_quantity_unit(item.unit), "filename": drawings[item.drawing_id].filename,
-                          "review_required": item.work_link_review, "line_ids": [line_id for line_id, _ in allocated.get(cid, [])]}
-                         for cid, item in items.items()],
+            "families": families,
             "unlinked_families": len(items.keys() - allocated.keys()), "unlinked_lines": len(unlinked),
             "unlinked_vnd": str(sum((line["reference_value"] for line in unlinked if line["reference_value"] is not None), Decimal(0))),
             "unpriced_unlinked_lines": sum(line["reference_value"] is None for line in unlinked)}
@@ -205,7 +209,7 @@ async def confirm_work_list_links(project_id: UUID, request: ConfirmLinks, db: A
     if request.revision != revision:
         raise HTTPException(409, "CAD hoặc danh mục đã thay đổi. Tải lại phần ghép nối trước khi xác nhận.")
     if request.threshold is None and len(request.lines) > 1 and not all(
-        any(part.split_quantity is not None for part in change.parts) for change in request.lines
+        any(part.split_quantity is not None or part.sheet_ids for part in change.parts) for change in request.lines
     ):
         raise HTTPException(422, "Xác nhận nhiều gợi ý cần ngưỡng đã xem hoặc phân bổ tường minh.")
     if request.threshold is not None:
@@ -216,7 +220,7 @@ async def confirm_work_list_links(project_id: UUID, request: ConfirmLinks, db: A
             line_id = str(change.line_id)
             eligible = {pair["cad_id"] for pair in suggestions.get(line_id, []) if pair["score"] > request.threshold}
             if change.replace_manual or line_id in existing or any(
-                part.split_quantity is not None or str(part.cad_id) not in eligible or str(part.cad_id) in occupied
+                part.split_quantity is not None or part.sheet_ids or str(part.cad_id) not in eligible or str(part.cad_id) in occupied
                 for part in change.parts
             ):
                 raise HTTPException(409, "Chỉ xác nhận hàng loạt gợi ý chưa ghép và có điểm cao hơn ngưỡng đã xem.")

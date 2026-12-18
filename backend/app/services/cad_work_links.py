@@ -140,6 +140,7 @@ def rank_suggestions(rows, items, memory, drawing_disciplines=None):
 class LinkPart(BaseModel):
     cad_id: UUID
     split_quantity: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=4)
+    sheet_ids: list[UUID] | None = Field(default=None, min_length=1, max_length=1000)
 
 
 class LinkLine(BaseModel):
@@ -172,6 +173,14 @@ def link_revision(rows, items):
     return sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def allocatable_sheets(source):
+    if source["schedule"]:
+        return {}
+    amounts = {part["sheet_id"]: Decimal(str(part.get("length_m", part.get("count", 0))))
+               for part in source["sheets"] if part.get("sheet_id")}
+    return amounts if sum(amounts.values()) == Decimal(source["measured_quantity"]) else {}
+
+
 def allocation_groups(rows):
     used = defaultdict(list)
     for row in rows:
@@ -190,8 +199,11 @@ def invalid_allocations(rows, items):
         if len(allocations) < 2:
             continue
         item = items.get(cad_id)
+        sheet_sets = [part.get("sheet_ids") if part else None for _, part in allocations]
+        sheet_ids = [sheet_id for sheet_set in sheet_sets if sheet_set for sheet_id in sheet_set]
         if (not item or not all(part and part["basis"] == "SPLIT" for _, part in allocations)
-                or sum(Decimal(part["quantity"]) for _, part in allocations) > item.total_qty):
+                or sum(Decimal(part["quantity"]) for _, part in allocations) > item.total_qty
+                or sheet_ids and (not all(sheet_sets) or len(sheet_ids) != len(set(sheet_ids)))):
             invalid.update(row_id for row_id, _ in allocations)
     return invalid
 
@@ -216,13 +228,25 @@ def confirm_links(rows, items, request):
             item = items.get(cad_id)
             if not item or item.total_qty <= 0 or work_quantity_unit(item.unit) != work_quantity_unit(row["unit"]):
                 raise ValueError("Nguồn CAD không còn khối lượng hoặc đơn vị không tương thích.")
+            source = evidence(item)
             split = part.split_quantity
+            sheets = [str(sheet_id) for sheet_id in part.sheet_ids or []]
+            if sheets:
+                available = allocatable_sheets(source)
+                if not set(sheets) <= available.keys() or len(sheets) != len(set(sheets)):
+                    raise ValueError("Chọn mỗi tờ có đủ bằng chứng để phân bổ đúng một lần.")
+                measured = sum(available[sheet_id] for sheet_id in sheets)
+                if split is not None and split != measured:
+                    raise ValueError("Khối lượng phân bổ phải bằng tổng các tờ đã chọn.")
+                split = measured
             if split is not None and (not change.note.strip() or split > item.total_qty or
                                       (work_quantity_unit(item.unit) == "count" and split != split.to_integral_value())):
                 raise ValueError("Phân bổ cần lý do và khối lượng hợp lệ trong phạm vi CAD.")
-            source = evidence(item)
+            contributing = ([entry for entry in source["sheets"] if entry["sheet_id"] in sheets] if sheets else
+                            source["sheets"] if split is None else None)
             parts.append({**source, "cad_id": cad_id, "quantity": str(split if split is not None else item.total_qty),
-                          "basis": "SPLIT" if split is not None else "SCHEDULE" if source["schedule"] else "CAD"})
+                          "basis": "SPLIT" if split is not None else "SCHEDULE" if source["schedule"] else "CAD",
+                          "sheet_ids": sheets or None, "contributing_sheets": contributing})
         quantity = sum(Decimal(part["quantity"]) for part in parts)
         updated[row_id] = {**row, "rejected_cad_ids": [cid for cid in row.get("rejected_cad_ids", []) if cid not in ids],
                            "decision": {"quantity_source": "CAD", "cad_ids": ids, "adjusted_quantity": None,

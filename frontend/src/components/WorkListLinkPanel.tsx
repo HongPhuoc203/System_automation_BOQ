@@ -22,8 +22,9 @@ interface Source {
   measured_quantity: string;
   review_required: boolean;
   line_ids: string[];
-  sheets: { label: string }[];
+  sheets: { sheet_id: string | null; label: string }[];
   schedule: { sheet: string; handle: string | null } | null;
+  allocatable_sheets: Record<string, number>;
 }
 
 interface Line {
@@ -54,7 +55,7 @@ interface LinkData {
 
 interface Change {
   line_id: string;
-  parts: { cad_id: string; split_quantity?: string }[];
+  parts: { cad_id: string; split_quantity?: string; sheet_ids?: string[] }[];
   note?: string;
   replace_manual?: boolean;
 }
@@ -80,7 +81,7 @@ export function WorkListLinkPanel({ projectId, revision, cadRevision, onSaved }:
   const [engineer, setEngineer] = useState("");
   const [manual, setManual] = useState(false);
   const [split, setSplit] = useState(false);
-  const [allocations, setAllocations] = useState<{ line_id: string; quantity: string; replace_manual?: boolean }[]>([]);
+  const [allocations, setAllocations] = useState<{ line_id: string; quantity: string; replace_manual?: boolean; sheet_ids?: string[] }[]>([]);
   const [note, setNote] = useState("");
   const [threshold, setThreshold] = useState("70");
   const [bulk, setBulk] = useState<{ revision: string; threshold: number; pairs: Suggestion[] }>();
@@ -239,13 +240,31 @@ export function WorkListLinkPanel({ projectId, revision, cadRevision, onSaved }:
                 <option value="">Chọn dòng</option>
                 {data.lines.filter((line) => line.unit_key === firstSource.unit_key).map((line) => <option key={line.id} value={line.id}>{lineLabel(line)}</option>)}
               </select>
-              <input className={`${input} w-28`} aria-label={`Khối lượng phân bổ ${index + 1}`} type="number" min="0.0001" step="0.0001" value={allocation.quantity}
+              <input className={`${input} w-28`} aria-label={`Khối lượng phân bổ ${index + 1}`} type="number" min="0.0001" step="0.0001"
+                value={allocation.quantity} disabled={!!allocation.sheet_ids?.length}
                 onChange={(event) => setAllocations((current) => current.map((entry, i) => i === index ? { ...entry, quantity: event.target.value } : entry))} />
               {byLine.get(allocation.line_id)?.manual_quantity && <label className="flex items-center gap-2 text-amber-900">
                 <input type="checkbox" checked={!!allocation.replace_manual}
                   onChange={(event) => setAllocations((current) => current.map((entry, i) => i === index ? { ...entry, replace_manual: event.target.checked } : entry))} />
                 Xác nhận thay khối lượng đã chốt
               </label>}
+              {!!Object.keys(firstSource.allocatable_sheets).length && <fieldset className="flex w-full flex-wrap gap-2 text-xs">
+                <legend>Tờ dùng cho dòng {index + 1}</legend>
+                {firstSource.sheets.filter((sheet) => sheet.sheet_id && sheet.sheet_id in firstSource.allocatable_sheets).map((sheet) => {
+                  const id = sheet.sheet_id!;
+                  return <label key={id} className="flex items-center gap-1">
+                    <input type="checkbox" checked={allocation.sheet_ids?.includes(id) ?? false}
+                      disabled={allocations.some((other, i) => i !== index && other.sheet_ids?.includes(id))}
+                      onChange={(event) => setAllocations((current) => current.map((entry, i) => {
+                        if (i !== index) return entry;
+                        const selected = entry.sheet_ids ?? [];
+                        const ids = event.target.checked ? [...selected, id] : selected.filter((value) => value !== id);
+                        return { ...entry, sheet_ids: ids, quantity: ids.length ? ids.reduce((sum, key) => sum + Number(firstSource.allocatable_sheets[key]), 0).toFixed(4) : "" };
+                      }))} />
+                    {sheet.label} ({qty(String(firstSource.allocatable_sheets[id]))})
+                  </label>;
+                })}
+              </fieldset>}
             </div>)}
             <input className={`${input} w-full`} aria-label="Lý do phân bổ" placeholder="Lý do phân bổ" value={note} maxLength={500} onChange={(event) => setNote(event.target.value)} />
             <div className="flex gap-2">
@@ -253,7 +272,7 @@ export function WorkListLinkPanel({ projectId, revision, cadRevision, onSaved }:
               <button type="button" className={primary} disabled={busy || !engineer.trim() || !note.trim() || allocations.some((entry) =>
                 !entry.line_id || Number(entry.quantity) <= 0 || !!byLine.get(entry.line_id)?.manual_quantity && !entry.replace_manual)}
                 onClick={() => confirm(allocations.map((entry) => ({ line_id: entry.line_id, note, replace_manual: entry.replace_manual,
-                  parts: [{ cad_id: firstSource.id, split_quantity: entry.quantity }] })))}>Xác nhận phân bổ</button>
+                  parts: [{ cad_id: firstSource.id, split_quantity: entry.quantity, sheet_ids: entry.sheet_ids?.length ? entry.sheet_ids : undefined }] })))}>Xác nhận phân bổ</button>
             </div>
           </div>}
         </div>

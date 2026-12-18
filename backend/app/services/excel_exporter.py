@@ -177,7 +177,9 @@ class ExcelExporterService:
             first = sheet.max_row + 1
             for part in link["parts"]:
                 source = drawings.get(UUID(part["drawing_id"]))
-                labels = ", ".join(dict.fromkeys(row["label"] for row in part["sheets"]))
+                labels = ", ".join(dict.fromkeys(row["label"] for row in part.get("contributing_sheets") or part["sheets"]))
+                if part["basis"] == "SPLIT" and not part.get("contributing_sheets") and labels:
+                    labels = f"Tham chiếu {labels}"
                 if part["schedule"]:
                     labels = f"{part['schedule']['sheet']} · {part['schedule']['handle'] or 'bảng thống kê'}"
                 sheet.append([item.description, safe_cell(source.filename if source else part["drawing_id"]),

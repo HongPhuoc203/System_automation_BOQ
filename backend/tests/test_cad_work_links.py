@@ -85,6 +85,25 @@ def test_explicit_split_prevents_double_use_and_over_allocation():
     assert [resolve_quantity(row, items)[0] for row in resolved] == [4, 6]
 
 
+def test_sheet_split_preserves_attribution_and_disallows_reuse():
+    from app.services.cad_work_links import ConfirmLinks, confirm_links
+
+    item = family(quantity="10")
+    sheets = [{"sheet_id": str(uuid4()), "label": label, "length_m": value} for label, value in (("A", 4), ("B", 6))]
+    item.sheet_breakdown = sheets
+    first, second = line(), line()
+    changes = [{"line_id": row["id"], "note": "Allocated by sheet", "parts": [
+        {"cad_id": str(item.id), "split_quantity": str(sheet["length_m"]), "sheet_ids": [sheet["sheet_id"]]}
+    ]} for row, sheet in zip((first, second), sheets, strict=True)]
+    items = {str(item.id): item}
+    request = ConfirmLinks(confirmed_by="Engineer", revision="fixture", lines=changes)
+    actual = confirm_links([first, second], items, request)
+    assert [row["decision"]["cad_link"]["parts"][0]["contributing_sheets"] for row in actual] == [[sheet] for sheet in sheets]
+    changes[1]["parts"][0].update(split_quantity="4", sheet_ids=[sheets[0]["sheet_id"]])
+    with pytest.raises(ValueError, match="phân bổ"):
+        confirm_links([first, second], items, ConfirmLinks(confirmed_by="Engineer", revision="fixture", lines=changes))
+
+
 @pytest.mark.parametrize("output", ["PRIVATE", "STATE"])
 def test_export_uses_formulas_for_confirmed_link_quantities(output):
     from io import BytesIO
