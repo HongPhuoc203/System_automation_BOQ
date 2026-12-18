@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Sao lưu PostgreSQL (MappingMemory, HistoricalQuote, NormCatalog, Projects/BOQ) từ Docker container me_postgres.
 
@@ -9,6 +9,7 @@
 .EXAMPLE
     .\scripts\backup_db.ps1
     .\scripts\backup_db.ps1 -BackupDir "G:\My Drive\MandE_Backups" -KeepDays 30
+    .\scripts\backup_db.ps1 -ContainerName me_postgres -PreserveBackups
 
     # Đăng ký chạy tự động 18:00 hằng ngày trên Windows Task Scheduler:
     # schtasks /Create /SC DAILY /TN "MandE_DB_Backup" /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\admin\Documents\MandE\scripts\backup_db.ps1" /ST 18:00 /F
@@ -18,7 +19,10 @@ param(
     [string]$BackupDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "backups"),
     [int]$KeepDays = 14,
     [int]$MinKeepCount = 3,
-    [string]$EnvFile = (Join-Path (Split-Path -Parent $PSScriptRoot) ".env")
+    [string]$EnvFile = (Join-Path (Split-Path -Parent $PSScriptRoot) ".env"),
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')]
+    [string]$ContainerName,
+    [switch]$PreserveBackups
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,25 +49,34 @@ if (-not (Test-Path $BackupDir)) {
     New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 }
 
-$Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+$Timestamp = Get-Date -Format "yyyyMMdd_HHmmss_fff"
 $OutFile = Join-Path $BackupDir "${PgDb}_${Timestamp}.dump"
+if ((Test-Path -LiteralPath $OutFile) -or (Test-Path -LiteralPath "$OutFile.err")) {
+    throw "Đường dẫn sao lưu đã tồn tại: $OutFile"
+}
+$DockerArgs = if ($ContainerName) { @("exec", $ContainerName) } else { @("compose", "exec", "-T", "postgres") }
+$DockerArgs += @("pg_dump", "-U", $PgUser, "-d", $PgDb, "-Fc")
 
 Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Bắt đầu sao lưu DB '$PgDb' (user='$PgUser') -> $OutFile"
 
 Push-Location $ProjectRoot
 try {
     $proc = Start-Process -FilePath "docker" `
-        -ArgumentList @("compose", "exec", "-T", "postgres", "pg_dump", "-U", $PgUser, "-d", $PgDb, "-Fc") `
+        -ArgumentList $DockerArgs `
         -NoNewWindow -Wait -PassThru `
         -RedirectStandardOutput $OutFile `
         -RedirectStandardError "$OutFile.err"
 
     if ($proc.ExitCode -ne 0) {
         $errMsg = if (Test-Path "$OutFile.err") { Get-Content "$OutFile.err" -Raw } else { "Unknown pg_dump error" }
-        Remove-Item -Path $OutFile, "$OutFile.err" -Force -ErrorAction SilentlyContinue
+        if (-not $PreserveBackups) {
+            Remove-Item -LiteralPath $OutFile, "$OutFile.err" -Force -ErrorAction SilentlyContinue
+        }
         throw "pg_dump thất bại (exit code $($proc.ExitCode)): $errMsg"
     }
-    Remove-Item -Path "$OutFile.err" -Force -ErrorAction SilentlyContinue
+    if (-not $PreserveBackups) {
+        Remove-Item -LiteralPath "$OutFile.err" -Force -ErrorAction SilentlyContinue
+    }
 }
 finally {
     Pop-Location
@@ -71,7 +84,9 @@ finally {
 
 $info = Get-Item $OutFile
 if ($info.Length -lt 100) {
-    Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+    if (-not $PreserveBackups) {
+        Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+    }
     throw "File sao lưu không hợp lệ (kích thước quá nhỏ: $($info.Length) bytes)."
 }
 
@@ -80,13 +95,13 @@ Write-Host "[OK] Sao lưu thành công: $OutFile ($sizeKb KB)"
 
 # Xoay vòng bản cũ (giữ tối thiểu $MinKeepCount bản gần nhất)
 $allDumps = Get-ChildItem -Path $BackupDir -Filter "${PgDb}_*.dump" | Sort-Object LastWriteTime -Descending
-if ($allDumps.Count -gt $MinKeepCount) {
+if (-not $PreserveBackups -and $allDumps.Count -gt $MinKeepCount) {
     $cutoff = (Get-Date).AddDays(-$KeepDays)
     $toDelete = $allDumps | Select-Object -Skip $MinKeepCount | Where-Object { $_.LastWriteTime -lt $cutoff }
     foreach ($old in $toDelete) {
-        Remove-Item -Path $old.FullName -Force
+        Remove-Item -LiteralPath $old.FullName -Force
         Write-Host "[CLEANUP] Đã xóa bản cũ: $($old.Name)"
     }
 }
 
-Write-Host "Hướng dẫn khôi phục (restore): docker compose exec -T postgres pg_restore -U $PgUser -d $PgDb --clean --if-exists < `"$OutFile`""
+Write-Host "Kiểm tra khôi phục bằng pg_restore --exit-on-error vào DB trống riêng. Xem docs/RUNBOOK_UPGRADE.md."
