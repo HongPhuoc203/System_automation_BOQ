@@ -87,17 +87,13 @@ def draft_rows(
             if row.get("decision") is None:
                 if row.get("list_quantity") is not None:
                     proposed["decision"] = {
-                        "quantity_source": "LIST", "cad_ids": [str(cad.id)] if cad else [], "note": "",
+                        "quantity_source": "LIST", "cad_ids": [], "note": "",
                     }
                     status = "LIST"
-                elif cad:
-                    proposed["decision"] = {"quantity_source": "CAD", "cad_ids": [str(cad.id)], "note": ""}
-                    status = "CAD"
+                if cad:
+                    notes.append(f"Ứng viên CAD: {cad.description} ({cad.total_qty} {cad.unit}). Xác nhận trong phần ghép nối.")
                 elif candidates:
                     notes.append("Có nhiều ứng viên CAD hoặc nhiều công tác trùng tên; cần QS đối chiếu.")
-            elif cad and row["decision"].get("quantity_source") in {"LIST", "ADJUSTED"} and not row["decision"].get("cad_ids"):
-                proposed["decision"] = {**row["decision"], "cad_ids": [str(cad.id)]}
-                notes.append("CAD đối chiếu tự động; giữ khối lượng QS đã chốt.")
             if project.quote_type == QuoteType.PRIVATE and private_price_source(proposed, confirmed_links(proposed, cad_by_id)) is None:
                 match = draft_kb_price(row, kb_by_name.get(normalize(row["description"]), []))
                 if match:
@@ -253,9 +249,5 @@ def suggest_accessories(staged: list[dict], metadata: dict, cad_by_id: dict, sel
         if any(value is None for value in quantities):
             continue
         references = ", ".join(str(parent["row_number"]) for parent in parents)
-        note = f"Ước tính 1 phụ kiện/thiết bị, theo dòng {references}; QS cần xác nhận."
-        row["decision"] = {
-            "quantity_source": "ADJUSTED", "cad_ids": [],
-            "adjusted_quantity": str(sum(quantities, Decimal(0))), "note": note,
-        }
-        metadata[row["id"]]["quantity_suggestion"] = "RULE"
+        suggested = sum(quantities, Decimal(0))
+        metadata[row["id"]]["notes"].append(f"Gợi ý {suggested} phụ kiện theo dòng {references}. QS cần xác nhận.")

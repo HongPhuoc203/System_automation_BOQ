@@ -146,18 +146,47 @@ class ExcelExporterService:
     ) -> bytes:
         wb = Workbook()
         drawings_map = drawings_by_id or {}
+        sources, cad_quantities = self._work_list_cad_sources(wb, boq_items, drawings_map)
 
         if output_type == QuoteType.STATE:
-            self._build_state_workbook(wb, project, boq_items, drawings_map, indirect_cost_rates)
+            self._build_state_workbook(wb, project, boq_items, drawings_map, indirect_cost_rates, cad_quantities)
         elif grouped_private or commercial:
-            self._build_grouped_private_workbook(wb, project, boq_items, drawings_map, vat_rate, commercial)
+            self._build_grouped_private_workbook(wb, project, boq_items, drawings_map, vat_rate, commercial, cad_quantities)
         else:
-            self._build_private_workbook(wb, project, boq_items, drawings_map, vat_rate)
+            self._build_private_workbook(wb, project, boq_items, drawings_map, vat_rate, cad_quantities)
+        if sources is not None:
+            wb.move_sheet(sources, len(wb.worksheets) - 1 - wb.index(sources))
 
         buf = io.BytesIO()
         wb.save(buf)
         buf.seek(0)
         return buf.getvalue()
+
+    def _work_list_cad_sources(self, wb, items, drawings):
+        from app.services.work_list import safe_cell
+
+        linked = [(item, link) for item in items if (link := getattr(item, "work_list_cad_link", None))]
+        if not linked:
+            return None, {}
+        sheet = wb.create_sheet("Nguon CAD")
+        sheet.append(["Công tác", "Bản vẽ", "Layer", "Block", "Tờ / ô thống kê", "ĐVT", "KL nguồn", "KL dùng", "Căn cứ", "Người xác nhận"])
+        self._style_header_row(sheet, 1, 10, self._styles())
+        sheet.freeze_panes = "B2"
+        refs = {}
+        for item, link in linked:
+            first = sheet.max_row + 1
+            for part in link["parts"]:
+                source = drawings.get(UUID(part["drawing_id"]))
+                labels = ", ".join(dict.fromkeys(row["label"] for row in part["sheets"]))
+                if part["schedule"]:
+                    labels = f"{part['schedule']['sheet']} · {part['schedule']['handle'] or 'bảng thống kê'}"
+                sheet.append([item.description, safe_cell(source.filename if source else part["drawing_id"]),
+                              safe_cell(part["layer"]), safe_cell(part["block"] or ""), safe_cell(labels), safe_cell(part["unit"]),
+                              float(part["measured_quantity"]), float(part["quantity"]) if part["basis"] == "SPLIT" else f"=G{sheet.max_row + 1}",
+                              part["basis"], safe_cell(link["confirmed_by"])])
+            refs[item.id] = f"=SUM('Nguon CAD'!H{first}:H{sheet.max_row})"
+        self._auto_fit_columns([sheet])
+        return sheet, refs
 
     def export_boq_workbook(
         self,
@@ -198,6 +227,7 @@ class ExcelExporterService:
         boq_items: Sequence[BoqItem],
         drawings_map: dict[UUID, Drawing],
         indirect_cost_rates: Optional[dict[str, float]],
+        cad_quantities: dict,
     ) -> None:
         st = self._styles()
 
@@ -251,7 +281,7 @@ class ExcelExporterService:
                     "CÔNG TÁC",
                     item.unit,
                     "",
-                    float(item.total_qty),
+                    cad_quantities.get(item.id, float(item.total_qty)),
                     "",
                     "",
                     row_total,
@@ -404,7 +434,7 @@ class ExcelExporterService:
         # Sheet 3: Diễn giải khối lượng
         # ======================================================================
         ws3 = wb.create_sheet(title="Dien giai khoi luong")
-        self._populate_quantity_explanation_sheet(ws3, project, boq_items, drawings_map, st)
+        self._populate_quantity_explanation_sheet(ws3, project, boq_items, drawings_map, st, cad_quantities)
 
         self._auto_fit_columns([ws1, ws2, ws3])
 
@@ -415,6 +445,7 @@ class ExcelExporterService:
         boq_items: Sequence[BoqItem],
         drawings_map: dict[UUID, Drawing],
         vat_rate: float,
+        cad_quantities: dict,
     ) -> None:
         st = self._styles()
         priv_summary = BoqCalculatorService.calculate_private_boq(boq_items, vat_rate=vat_rate)
@@ -464,7 +495,7 @@ class ExcelExporterService:
                     desc,
                     item.brand_origin or "-",
                     item.unit,
-                    float(item.total_qty),
+                    cad_quantities.get(item.id, float(item.total_qty)),
                     float(line.material_unit_price if line else 0),
                     float(line.labor_unit_price if line else 0),
                     f"=ROUND(F{r}*G{r},2)",
@@ -514,13 +545,13 @@ class ExcelExporterService:
         # Sheet 2: Diễn giải khối lượng
         # ======================================================================
         ws2 = wb.create_sheet(title="Dien giai khoi luong")
-        self._populate_quantity_explanation_sheet(ws2, project, boq_items, drawings_map, st)
+        self._populate_quantity_explanation_sheet(ws2, project, boq_items, drawings_map, st, cad_quantities)
 
         self._auto_fit_columns([ws1, ws2])
 
     def _build_grouped_private_workbook(
         self, wb: Workbook, project: Project, boq_items: Sequence[BoqItem],
-        drawings_map: dict[UUID, Drawing], vat_rate: float, commercial: CommercialQuoteOptions | None,
+        drawings_map: dict[UUID, Drawing], vat_rate: float, commercial: CommercialQuoteOptions | None, cad_quantities: dict,
     ) -> None:
         from app.services.work_list import group_rate_bases, row_role, safe_cell
 
@@ -579,7 +610,8 @@ class ExcelExporterService:
                 else:
                     line_numbers[row["id"]] = r
                     ws.append([safe_cell(row.get("line_code", "")), item.description, item.specification, item.brand_origin,
-                               item.unit, float(item.total_qty), float(item.market_material_price), float(item.market_labor_price),
+                               item.unit, cad_quantities.get(item.id, float(item.total_qty)),
+                               float(item.market_material_price), float(item.market_labor_price),
                                f"=ROUND(F{r}*G{r},2)", f"=ROUND(F{r}*H{r},2)", f"=I{r}+J{r}", note])
                 for cell in ws[r][5:11]:
                     cell.number_format = "#,##0.####" if cell.column == 6 else "#,##0.00"
@@ -637,7 +669,7 @@ class ExcelExporterService:
             summary.append([])
             summary.append(["ĐẠI DIỆN KHÁCH HÀNG", None, None, "ĐẠI DIỆN ĐƠN VỊ CHÀO GIÁ"])
         if explanation is not None:
-            self._populate_quantity_explanation_sheet(explanation, project, boq_items, drawings_map, styles)
+            self._populate_quantity_explanation_sheet(explanation, project, boq_items, drawings_map, styles, cad_quantities)
             work_rows = {row["id"]: row for row in project.work_list or []}
             for column, title in enumerate(("Nhóm công việc", "KL thiết kế gốc", "Thành tiền Excel nguồn"), start=11):
                 explanation.cell(3, column, title)
@@ -659,6 +691,7 @@ class ExcelExporterService:
         boq_items: Sequence[BoqItem],
         drawings_map: dict[UUID, Drawing],
         st: dict,
+        cad_quantities: dict,
     ) -> None:
         ws["A1"] = f"BẢNG DIỄN GIẢI KHỐI LƯỢNG BÓC TÁCH TỪ BẢN VẼ CAD - {project.name}"
         ws["A1"].font = st["title_font"]
@@ -696,7 +729,7 @@ class ExcelExporterService:
                     item.unit,
                     float(item.horizontal_qty),
                     float(item.vertical_qty),
-                    f"=G{r}+H{r}" if item.total_qty == item.horizontal_qty + item.vertical_qty else float(item.total_qty),
+                    cad_quantities.get(item.id, f"=G{r}+H{r}" if item.total_qty == item.horizontal_qty + item.vertical_qty else float(item.total_qty)),
                     item.calculation_formula or "",
                 ]
             )

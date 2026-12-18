@@ -37,3 +37,17 @@ def cad_quantity_unit(entity_type: str, rate_unit: str | None = None) -> str:
     if rate_unit and is_compatible_cad_unit(entity_type, rate_unit):
         return unit_parts(rate_unit)[1]
     return "cái"
+
+
+def work_quantity_unit(unit: str) -> str:
+    """Group convertible spellings while keeping batch multipliers distinct."""
+    size, label = unit_parts(unit)
+    folded = lambda text: "".join(c for c in unicodedata.normalize("NFKD", text.replace("đ", "d"))
+                                  if not unicodedata.combining(c))
+    label = folded(label)
+    if label in {folded(value) for value in _COUNTS} | {"to", "pair", "cap"}:
+        # A pair is a distinct quantity from a piece or a set.
+        label = "pair" if label in {"pair", "cap"} else "count"
+    elif label in {folded(value) for value in _METERS}:
+        label = "m"
+    return label if size == 1 else f"{size} {label}"

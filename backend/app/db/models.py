@@ -637,6 +637,19 @@ class MappingMemory(TimestampMixin, Base):
     )
 
 
+class WorkListMappingMemory(Base):
+    """Confirmed Work List links have their own signature space within mapping memory."""
+
+    __tablename__ = "work_list_mapping_memories"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cad_signature: Mapped[str] = mapped_column(Text, index=True, nullable=False)
+    line_signature: Mapped[str] = mapped_column(Text, nullable=False)
+    unit: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    last_project: Mapped[str] = mapped_column(String(255), nullable=False)
+
+
 # ==============================================================================
 # 8. HistoricalQuote & HistoricalQuoteItem (Kho tri thức báo giá cũ)
 # ==============================================================================

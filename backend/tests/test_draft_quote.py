@@ -10,7 +10,7 @@ from app.services.draft_quote import draft_rows
 from app.services.excel_exporter import ExcelExporterService
 
 
-def test_draft_uses_list_and_safe_cad_matches_without_saving_provisional_values():
+def test_draft_uses_list_and_keeps_cad_candidates_unfilled_until_confirmation():
     def line(number, name, unit="m", quantity=None, material=None):
         return {
             "id": str(uuid4()), "filename": "test.xlsx", "sheet": "Điện", "row_number": number,
@@ -45,20 +45,20 @@ def test_draft_uses_list_and_safe_cad_matches_without_saving_provisional_values(
     draft = draft_rows(project, cad, {drawing.id: drawing}, ["Điện"], [(kb, quote)])
     rows = {row["description"]: row for row in draft["rows"]}
     assert rows["Công tắc đơn"]["draft_quantity_source"] == "LIST"
-    assert rows["Ổ cắm đơn"]["draft_quantity_source"] == "CAD"
-    assert rows["Đế âm"]["draft_quantity_source"] == "RULE"
-    assert rows["Đế âm"]["quoted_quantity"] == "8"
+    assert rows["Ổ cắm đơn"]["draft_quantity_source"] is None
+    assert rows["Ổ cắm đơn"]["quoted_quantity"] is None
+    assert rows["Đế âm"]["quoted_quantity"] is None
     assert rows["Ống D25"]["draft_amount"] is None
-    assert rows["Ống D20"]["quoted_quantity"] == "6"
+    assert rows["Ống D20"]["quoted_quantity"] is None
     assert rows["Ống D20"]["draft_amount"] is None
     assert rows["Máng cáp"]["price_source"] == "KB"
     assert rows["MCCB"]["effective_role"] == "INCLUDED"
     assert draft["summary"] == {
-        "amount": "3100.00", "billable": 7, "priced": 5,
-        "pending_quantity": 1, "pending_price": 1, "review": 0,
+        "amount": "2100.00", "billable": 7, "priced": 3,
+        "pending_quantity": 4, "pending_price": 0, "review": 0,
     }
     assert all(row["decision"] is None for row in project.work_list)
     workbook = load_workbook(BytesIO(ExcelExporterService().export_work_list_draft(project, draft)))
-    assert workbook["Tong hop"]["G4"].value == 3100
+    assert workbook["Tong hop"]["G4"].value == 2100
     assert workbook["Khoi luong va gia"]["N6"].value is None
     assert workbook["Khoi luong va gia"]["N7"].value is None

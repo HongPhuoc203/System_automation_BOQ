@@ -10,6 +10,10 @@ quote:
   file: null
   sheets: {}
 anchors: []
+# Document verified links before viewing suggestions. Each entry identifies a quote
+# sheet/row, a tolerance_pct, and the contributing families (drawing, layer, block).
+# Use null block for a route. Include all contributing families for a summed line.
+suggestion_links: []
 not_derivable:
   classification: guess
   rules:

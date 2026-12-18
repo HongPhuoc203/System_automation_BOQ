@@ -8,8 +8,10 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, Field
 
 from app.db.models import BoqItem, Drawing, HistoricalQuoteItem, Project, QuoteType, SystemCategory
+from app.services.cad_work_links import confirmed_link_quantity, invalid_allocations
 from app.services.calculator import BoqCalculatorService
 from app.services.quote_kb_service import QuoteKbService
+from app.services.units import work_quantity_unit
 
 
 class WorkListColumns(BaseModel):
@@ -48,6 +50,7 @@ class WorkListDecision(BaseModel):
     price_reference_id: UUID | None = None
     group_rate: GroupPriceRule | None = None
     role: Literal["BILLABLE", "INCLUDED"] | None = None
+    confirmed_by: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"\S")
 
 
 def normalize(value: str) -> str:
@@ -230,12 +233,13 @@ def resolve_quantity(row: dict, items: dict[str, BoqItem]) -> tuple[Decimal, lis
         item = items.get(item_id)
         if item is None:
             raise ValueError("Kết quả CAD đã thay đổi. Hãy ghép lại dòng này.")
-        if normalize(item.unit) != normalize(row["unit"]):
+        if work_quantity_unit(item.unit) != work_quantity_unit(row["unit"]):
             raise ValueError("Đơn vị list và CAD phải khớp.")
         candidates.append(item)
     source = data["quantity_source"]
     if source == "CAD" and candidates:
-        quantity = sum((item.total_qty for item in candidates), Decimal(0))
+        quantity = (confirmed_link_quantity(data, candidates) if data.get("cad_link") else
+                    sum((item.total_qty for item in candidates), Decimal(0)))
         confirmed = data.get("confirmed_quantity")
         if confirmed is not None and Decimal(confirmed) != quantity:
             raise ValueError("Khối lượng CAD đã thay đổi. Hãy rà soát và chốt lại.")
@@ -245,6 +249,20 @@ def resolve_quantity(row: dict, items: dict[str, BoqItem]) -> tuple[Decimal, lis
     if source == "ADJUSTED" and data["adjusted_quantity"] is not None and data["note"].strip():
         return Decimal(data["adjusted_quantity"]), candidates
     raise ValueError("Chọn dòng CAD, khối lượng từ list hoặc nhập khối lượng điều chỉnh kèm lý do.")
+
+
+def cad_allocated_rates(row, linked):
+    amounts = {part["cad_id"]: Decimal(part["quantity"]) for part in
+               (row["decision"].get("cad_link") or {}).get("parts", [])}
+    weights = [amounts.get(str(item.id), item.total_qty) for item in linked]
+    zero = Decimal(0)
+    total = sum(weights, zero)
+    factors = [weight / item.total_qty if item.total_qty else zero for item, weight in zip(linked, weights, strict=True)]
+    state = [sum(((getattr(item, field) or zero) * factor for item, factor in zip(linked, factors, strict=True)), zero) / total
+             if total else zero for field in ("material_cost_state", "labor_cost_state", "machine_cost_state")]
+    private = [sum(((getattr(item, field) or zero) * weight for item, weight in zip(linked, weights, strict=True)), zero) / total
+               if total else zero for field in ("market_material_price", "market_labor_price")]
+    return state, private, factors
 
 
 def safe_cell(value: str) -> str:
@@ -267,8 +285,8 @@ def project_quote_rows(
 ) -> list[BoqItem]:
     by_id = {str(item.id): item for item in cad_items}
     rows = []
-    used = set()
     source_rows = work_rows if work_rows is not None else project.work_list or []
+    invalid = invalid_allocations(project.work_list or source_rows, by_id)
     parents_with_billable_children = {
         source_coordinate(row, row["parent_row"]) for row in source_rows
         if row.get("parent_row") is not None and row_role(row) == "BILLABLE"
@@ -280,25 +298,15 @@ def project_quote_rows(
             raise ValueError(f"{row['sheet']} · dòng {row['row_number']}: chọn tính tiền theo tủ hoặc theo linh kiện.")
         try:
             quantity, linked = resolve_quantity(row, by_id)
-            ids = {item.id for item in linked}
-            if used.intersection(ids):
+            if row["id"] in invalid:
                 raise ValueError("Dòng CAD đã được dùng cho công tác khác.")
-            used.update(ids)
         except ValueError as exc:
             raise ValueError(f"{row['sheet']} · dòng {row['row_number']}: {exc}") from exc
         source = row["decision"]["quantity_source"]
         description = safe_cell(row["description"])
         unit = safe_cell(row["unit"])
-        cad_quantity = sum((item.total_qty for item in linked), Decimal(0))
         zero = Decimal(0)
-        state_rates = [
-            sum((getattr(item, field) for item in linked), zero) / cad_quantity if cad_quantity else zero
-            for field in ("material_cost_state", "labor_cost_state", "machine_cost_state")
-        ]
-        private_rates = [
-            sum((getattr(item, field) * item.total_qty for item in linked), zero) / cad_quantity if cad_quantity else zero
-            for field in ("market_material_price", "market_labor_price")
-        ]
+        state_rates, private_rates, factors = cad_allocated_rates(row, linked)
         if require_private_prices and quantity and private_price_source(row, linked) is None:
             raise ValueError(f"{row['sheet']} · dòng {row['row_number']}: chưa có đơn giá. Nhập giá hoặc xác nhận 0 đồng.")
         for mode, rates in ((QuoteType.STATE, state_rates), (QuoteType.PRIVATE, private_rates)):
@@ -331,12 +339,13 @@ def project_quote_rows(
             else safe_cell(next(iter(brands))) if len(brands) == 1 else None,
             norm_code=next(iter(codes)) if len(codes) == 1 else "UNMAPPED",
             total_qty=quantity,
-            horizontal_qty=sum((item.horizontal_qty for item in linked), zero),
-            vertical_qty=sum((item.vertical_qty for item in linked), zero),
+            horizontal_qty=sum((item.horizontal_qty * factor for item, factor in zip(linked, factors, strict=True)), zero),
+            vertical_qty=sum((item.vertical_qty * factor for item, factor in zip(linked, factors, strict=True)), zero),
             calculation_formula=provenance,
             market_material_price=private_rates[0],
             market_labor_price=private_rates[1],
         )
+        item.work_list_cad_link = row["decision"].get("cad_link") if source == "CAD" else None
         cost = BoqCalculatorService.calculate_kb_item_costs(
             total_qty=quantity, material_unit_price=state_rates[0], labor_unit_price=state_rates[1],
             machine_unit_price=state_rates[2], item_name=description, unit=unit,
@@ -390,6 +399,7 @@ def build_release_comparison(
     active_scope_sheets = [s for s in all_sheets if s in in_scope_set]
 
     by_id = {str(item.id): item for item in cad_items}
+    invalid = invalid_allocations(source_rows, by_id)
     child_counts = Counter(
         source_coordinate(row, row["parent_row"])
         for row in source_rows
@@ -434,6 +444,9 @@ def build_release_comparison(
                 double_count_warning = True
                 row_error = "Chọn tính trọn bộ tủ hoặc tính từng linh kiện."
             try:
+                if row["id"] in invalid:
+                    double_count_warning = True
+                    raise ValueError("Nguồn CAD cần kiểm tra phân bổ trước khi tính khối lượng.")
                 quoted_qty, linked = resolve_quantity(row, by_id)
             except ValueError as exc:
                 row_error = row_error or str(exc)
@@ -462,12 +475,8 @@ def build_release_comparison(
         quoted_amt: Decimal | None = None
 
         if role == "BILLABLE" and quoted_qty is not None:
-            cad_qty = sum((item.total_qty for item in linked), zero)
+            state_rates, private_rates, _ = cad_allocated_rates(row, linked)
             if is_state:
-                state_rates = [
-                    sum((getattr(item, field) for item in linked), zero) / cad_qty if cad_qty else zero
-                    for field in ("material_cost_state", "labor_cost_state", "machine_cost_state")
-                ]
                 overrides = row.get("prices", {}).get("STATE", {})
                 for idx, field in enumerate(("material_price", "labor_price", "machine_price")):
                     if overrides.get(field) is not None:
@@ -478,10 +487,6 @@ def build_release_comparison(
                 mach_cost = (quoted_qty * mach_rate).quantize(two_dp, rounding=ROUND_HALF_UP)
                 quoted_amt = quoted_mat_cost + quoted_lab_cost + mach_cost
             else:
-                private_rates = [
-                    sum((getattr(item, field) * item.total_qty for item in linked), zero) / cad_qty if cad_qty else zero
-                    for field in ("market_material_price", "market_labor_price")
-                ]
                 overrides = row.get("prices", {}).get("PRIVATE", {})
                 for idx, field in enumerate(("material_price", "labor_price")):
                     if overrides.get(field) is not None:

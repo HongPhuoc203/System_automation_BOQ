@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { exportCommercialQuote, requestJson } from "@/lib/api";
 import { WorkListDraftPanel } from "@/components/WorkListDraftPanel";
+import { WorkListLinkPanel } from "@/components/WorkListLinkPanel";
 import { formatQty, type QuoteType } from "@/lib/types";
 import { ReleaseComparisonPanel } from "./ReleaseComparisonPanel";
 
@@ -15,7 +16,7 @@ type Decision = {
   group_rate?: GroupRate | null;
 } & PriceFields;
 type WorkRow = {
-  id: string; description: string; unit: string; specification: string; filename: string;
+  id: string; description: string; unit: string; unit_key?: string; specification: string; filename: string;
   sheet: string; row_number: number; list_quantity: string | null; decision: Decision | null;
   resolved_quantity: string | null; suggested_cad_ids: string[];
   prices?: Partial<Record<QuoteType, PriceFields>>;
@@ -35,7 +36,7 @@ type WorkRow = {
 type PriceSuggestion = {
   id: string; project: string; date: string; sheet?: string; row?: number; material_price: string; labor_price: string;
 };
-type CadRow = { id: string; description: string; unit: string; floor: string; layer: string; quantity: string; specification: string | null };
+type CadRow = { id: string; description: string; unit: string; unit_key?: string; floor: string; layer: string; quantity: string; specification: string | null };
 type Sheet = { name: string; rows: string[][] };
 type Preview = { new_rows: WorkRow[]; updates: WorkRow[]; duplicates: WorkRow[]; conflicts: WorkRow[] };
 type Columns = {
@@ -514,6 +515,7 @@ export function WorkListPanel({
 
         {showReview && rows.length > 0 && (
           <>
+            <WorkListLinkPanel projectId={projectId} revision={comparisonRevision} cadRevision={cadRevision} onSaved={load} />
             <div className="flex flex-wrap items-center gap-3 rounded-xl bg-slate-50 p-3">
               <input type="search" aria-label="Tìm công tác" placeholder="Tìm công tác, quy cách hoặc sheet"
                 value={query} onChange={(event) => setQuery(event.target.value)} className={`${inputClass} min-w-0 flex-1`} />
@@ -540,7 +542,7 @@ export function WorkListPanel({
             </div>
             {!visibleRows.length && <p className="px-1 py-4 text-sm text-slate-600">Không có công tác khớp bộ lọc.</p>}
             {visibleRows.map((row) => (
-              <WorkListRow key={`${row.id}:${quoteType}`} row={row} quoteType={quoteType}
+              <WorkListRow key={`${row.id}:${quoteType}:${row.decision?.quantity_source}:${row.decision?.cad_ids.join(",")}`} row={row} quoteType={quoteType}
                 focused={focusedRowId === row.id}
                 cad={cad.filter((item) => !linkedIds.has(item.id) || row.decision?.cad_ids.includes(item.id))}
                 onPackage={(strategy) => savePackage(row.id, strategy)}
@@ -668,7 +670,7 @@ function WorkListRow({ row, quoteType, cad, focused, onSave, onPackage, onSugges
     if (focused) setOpen(true);
   }, [focused]);
   const keyOf = (value: string) => value.normalize("NFC").trim().toLocaleLowerCase("vi").replace(/\s+/g, " ");
-  const choices = open ? cad.filter((item) => keyOf(item.unit) === keyOf(row.unit)) : [];
+  const choices = open ? cad.filter((item) => (item.unit_key ?? keyOf(item.unit)) === (row.unit_key ?? keyOf(row.unit))) : [];
   const selected = choices.filter((item) => ids.includes(item.id));
 
   async function save(event: FormEvent) {
