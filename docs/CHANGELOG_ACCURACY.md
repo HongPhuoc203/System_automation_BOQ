@@ -956,3 +956,47 @@ Both `python -m benchmarks.run --all` modes completed. All 16 automatic and 13 a
 | Synthetic | WC | 2 | 2 → 2 | Skipped |
 | Synthetic | Pipe, m | 20 | 18 → 18 | Skipped |
 | Synthetic | Socket | 4 | Missing → missing | Skipped |
+
+## Phase 10 — Confirmed CAD links to the Work List
+
+Phase 10 application commit `bfc722a62277a1e7ad766a9d0e8acc26406aff46` was verified on `accuracy/phase-10` from Phase 9.1 `b4c7b42071b2ae80c9d591b73a157b15250deba7`. The isolated Compose project was `mande_phase4b_e2e_20261216` with database `mande_e2e`. The initial BN Chrome and memory confirmations ran at `14fbeb60569984a22e996d499814112a6dfb6c3f`. The BG sheet allocations and final export checks ran at `bfc722a`.
+
+| Running service | Tag | Image ID |
+| --- | --- | --- |
+| API and both Celery workers | `mande-backend:latest` | `sha256:9ee1abfb68ead4726e4131b5d78601423ebcbf6321cfbc9775793f1e483e5f3c` |
+| Frontend | `node:20-alpine` | `sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293` |
+| PostgreSQL | `pgvector/pgvector:pg16` | `sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f` |
+
+### Work List linking
+
+The Link panel ranks up to three suggestions from either side of the Work List. The deterministic score exposes unit compatibility, normalized Vietnamese terms and sizes, discipline, order-of-magnitude quantity evidence, and mapping memory. The panel shows the unlinked counts and known source value in VND. Engineers can pick another source, reject a pair, sum sources, or review a batch above a chosen threshold before submitting it. Replacing confirmed List or manual quantities requires explicit acknowledgement. The draft shows unconfirmed CAD matches as suggestions and leaves those CAD quantities empty.
+
+Each confirmation stores the project line, drawing, available sheet or schedule evidence, the entered reviewer, quantities, and the CAD review flag. Explicit splits allocate within the measured total. Where the takeoff reconciles by sheet, selected sheets supply the allocation and each selected sheet can contribute once. Numeric splits retain their CAD reference evidence and the engineer's explanation. Changing the underlying measured quantity or source attribution invalidates the confirmation. Final export quantities sum the named CAD source rows through live Excel formulas.
+
+The new Work List mapping memory stores normalized CAD and line signatures with distinct project confirmations. A second synthetic project showed the first project's name and confidence `0.50`, and a confirmed repeat raised it to `0.67`. The initial synthetic bulk previews started with zero links. A threshold of 100 rejected both batches, and the reviewed batches above 20 filled two lines each. On the final commit, a third project showed the two learned suggestions above 50. Its Chrome preview issued zero confirmation POSTs. The named confirmation filled quantities 2 and 18 in 0.790 s from scripted review to readback. [Synthetic bulk and mapping-memory evidence](../benchmarks/reports/phase10-memory-bulk.json), [Final Chrome bulk test](../benchmarks/reports/phase10-chrome-bulk.json)
+
+Alembic `20261218_0012` adds the Work List mapping memory table. Its downgrade dropped the table inside a rolled-back savepoint. The isolated database stayed on `20261218_0012`. The five red tests before the relevant changes reproduced unit alias rejection, absent ranking and confirmation support, and missing sheet allocation attribution. The final verification passed 82 backend tests, 12 benchmark unit tests and `tsc --noEmit --incremental false`.
+
+### Live reference-quote verification
+
+BN DIEN imported 126 rows and BG imported 132 rows from the original reference files. The initial Link panel after resolving package roles showed 82 unlinked BN lines worth 1,745,399,584.68 VND and 104 unlinked BG lines worth 2,624,060,514.19 VND. Preview left the projects without CAD links. Manual overwrite and duplicate-sheet attempts returned 422. The stale-preview attempt returned 409, and a rejected pair stayed out of suggestions. [Initial Work List and negative checks](../benchmarks/reports/phase10-e2e-ready.json)
+
+| Case | Confirmed links | Linked quote value | Linked and quantity-exact quote value | Outcome |
+| --- | --- | ---: | ---: | --- |
+| BN DIEN | Round downlight 28 and switch candidate 16 | 7,222,826.30 VND | 7,222,826.30 VND | PASS |
+| BG | Branch joints 28 on S07 and 32 on S10/S12 | 11,074,560.00 VND | 5,537,280.00 VND | PASS |
+
+BN Chrome took 1.798 s from scripted review to readback, including 1.684 s after submission. The second BN action took 60.6 ms through the API. The BG Chrome allocation saved two lines in 0.697 s from scripted review to readback, including 0.353 s after submission. These are automated timings. [BN Chrome evidence](../benchmarks/reports/phase10-chrome.json), [BG Chrome evidence](../benchmarks/reports/phase10-chrome-bg.json)
+
+LibreOffice Calc `26.8.3.1` ran inside the isolated backend container and cached all four expected quantities with zero formula errors. Editing the BN downlight source from 28 to 29 in a generated workbook updated the quote quantity and changed its line amount from 5,972,340.37 to 6,185,638.24 VND. The accurate-value column tests quantity equality against the imported reference. The isolated database recorded two link audit entries in each project. The human confirmation time, exact product specifications and held-out project performance remain unverified. BG's workshop attribution follows the existing dev sheet evidence. [Exports, cached quantities and edit replay](../benchmarks/reports/phase10-final-live.json)
+
+### Evidence-limited suggestion benchmark
+
+The Phase 9 mapping-gap report documents two high-confidence quote-line links, both from scope-uncertain BN NUOC. They cover four CAD families and 48,934,588.89 VND of documented reference value. BG and BN DIEN have candidate families and proxies with no positive links for scoring. Automatic and assisted suggestion runs used their respective CAD outputs and empty Work List memory. A line hit finds at least one documented contributor. Accurate linked value requires every documented contributor to be present within the tested rank and the resulting quantity to meet the reference tolerance.
+
+| Mode | List top 1 | List top 3 | CAD family top 1 / top 3 | Correctly suggested linked VND, top 1 / top 3 | Linked and accurate VND, top 1 / top 3 |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Automatic | 1/2 | 1/2 | 0/4 / 0/4 | 33,949,740.74 / 33,949,740.74 | 0 / 0 |
+| Assisted | 1/2 | 1/2 | 0/4 / 0/4 | 33,949,740.74 / 33,949,740.74 | 0 / 0 |
+
+The held-out template now accepts verified quote-line references and each contributing drawing, layer and block. Both full CAD benchmark modes completed on `bfc722a`. All 16 automatic and 13 assisted takeoff anchor quantities and statuses matched Phase 9.1. The isolated stack was stopped with its PostgreSQL and MinIO volumes retained. The primary database was untouched. [Automatic suggestions](../benchmarks/reports/phase10-suggestions-auto.json), [Assisted suggestions](../benchmarks/reports/phase10-suggestions-assisted.json), [Automatic takeoff](../benchmarks/reports/summary_20261218T130805423671Z.md), [Assisted takeoff](../benchmarks/reports/summary_20261218T130805421631Z.md)
